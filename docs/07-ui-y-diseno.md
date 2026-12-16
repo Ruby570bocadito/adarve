@@ -33,7 +33,7 @@ La voz es la de un centinela tranquilo: habla en primera persona, dice qué repa
 3. **Una cifra principal por vista.** La puntuación de postura es la cifra principal (44 px); el recuento va en filas a su lado y el resto son gráficos pequeños. Nada pasa de 48 px: es una herramienta de trabajo, no una portada.
 4. **La selección es una línea de luna.** La pestaña activa, el modo elegido, el tramo pulsado o la ronda actual se marcan con una línea de 1 px del color luna, del ancho de su etiqueta; no con fondos ni recuadros.
 5. **Títulos en frase normal.** Sin versalitas ni letras espaciadas; los títulos de tarjeta van a 15 px en el color del texto y los números, en cifras tabulares para que no bailen al actualizarse.
-6. **Claro y oscuro de verdad.** Cada tema tiene sus propios valores de color; el oscuro no es una inversión automática del claro. Se respeta `prefers-color-scheme` y hay un selector manual (el botón de luna y sol).
+6. **Claro y oscuro de verdad.** Cada tema tiene sus propios valores de color; el oscuro no es una inversión automática del claro. El informe HTML respeta `prefers-color-scheme`; la consola abre en noche, el tema de la marca. Los dos tienen un selector manual (el botón de luna y sol).
 7. **Accesible.** Navegable con teclado (`<details>`, botones reales), foco visible, `aria-pressed` en los filtros, contraste AA también de día (los textos naranja y amarillo usan su variante oscura) y diseño adaptable hasta 375 px sin scroll horizontal. En el móvil, la muralla se lee en filas.
 
 ## Tokens de diseño
@@ -105,7 +105,7 @@ Un panel en el navegador para trabajar con un equipo, no solo mirar una foto. Se
 | **Rondas** | La ronda diaria (`schedule`) y sus ejecuciones, las rondas guardadas con su puntuación y variación, y las reparaciones aplicadas con el comando para deshacerlas |
 | **Excepciones** | Vigencia de cada excepción: en naranja si caduca en menos de 30 días, en rojo si ha caducado |
 
-Al abrirla hace una ronda si la última tiene más de una hora. El botón **Hacer la ronda** añade una torre a las rondas. Temas noche (por defecto) y día con el botón de luna y sol, y diseño adaptable hasta 375 px sin scroll horizontal.
+Al abrirla no escanea por su cuenta: si no hay rondas, o la última tiene más de una hora, lo propone con un botón. El botón **Hacer la ronda** añade una torre a las rondas. Temas noche (por defecto) y día con el botón de luna y sol, y diseño adaptable hasta 375 px sin scroll horizontal.
 
 ## Consola de texto (✅)
 

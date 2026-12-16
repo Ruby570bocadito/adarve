@@ -66,8 +66,9 @@ type References struct {
 	URLs             []string `yaml:"urls,omitempty" json:"urls,omitempty"`
 }
 
-// Remediation describe cómo corregir el control. En la fase 2 se añadirá la
-// acción automatizada (action); por ahora es guía para el operador.
+// Remediation describe cómo corregir el control: la guía para el operador
+// (resumen, ruta de GPO, comandos) y, si las hay, las acciones que aplica
+// adarve harden (Actions).
 type Remediation struct {
 	Summary        string `yaml:"summary" json:"summary"`
 	GPO            string `yaml:"gpo,omitempty" json:"gpo,omitempty"`

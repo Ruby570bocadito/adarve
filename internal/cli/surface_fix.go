@@ -211,8 +211,9 @@ func runSurfaceFix(f surfaceFixFlags, ids []string) error {
 		DeadmanTimeout: f.confirmTimeout,
 	}
 	if !f.noDeadman {
-		x.ConfirmRemote = confirmRemote(s)
-		x.ArmDeadman = func(id string, t time.Duration) error { return remediate.SpawnDeadman(store.Dir, id, t) }
+		// El mismo dead-man switch que harden: como tarea del sistema, que
+		// sobrevive a un reinicio, y con aviso si solo puede ser un proceso.
+		withDeadman(s, x, store.Dir)
 	}
 	fmt.Println()
 	m, err := x.Execute(ctx, store.NewManifest(info.Hostname, "surface", version.Version, 0), items)

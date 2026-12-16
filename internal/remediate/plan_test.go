@@ -695,3 +695,59 @@ func TestValidateActionParams(t *testing.T) {
 		t.Error("rule.ActionOS debe reflejar Spec.OS")
 	}
 }
+
+// Si el acceso remoto no se confirma y deshacerlo falla, no se anuncia como
+// revertido: el resultado es un fallo con instrucciones y el evento lleva el
+// error.
+func TestRemoteRevertFailureIsReported(t *testing.T) {
+	memSys = map[string]string{"r": "0"}
+	rules := []*rule.Rule{memRule("T-R-001", "r", "atascado", "low", "remote-access", act("r", "atascado", "stuck"))}
+	ctx := context.Background()
+	items := BuildPlan(ctx, engine.New().Run(ctx, rules, nil), Options{Wave: 1, IncludeRemote: true})
+	x, st := newExecutor(t)
+	x.ArmDeadman = func(string, time.Duration) error { return nil }
+	x.ConfirmRemote = func(time.Duration) bool { return false }
+	x.DeadmanTimeout = time.Minute
+	var revertErr error
+	sawRevert := false
+	x.Events = func(e Event) {
+		if e.Kind == "remote-reverted" {
+			sawRevert, revertErr = true, e.Err
+		}
+	}
+	m, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawRevert || revertErr == nil {
+		t.Errorf("el evento remote-reverted debe llevar el error (visto %v, err %v)", sawRevert, revertErr)
+	}
+	if items[0].Outcome != OutcomeFailed || !strings.Contains(items[0].Message, "NO se pudo deshacer") ||
+		!strings.Contains(items[0].Message, m.ID) {
+		t.Errorf("outcome %q, mensaje %q", items[0].Outcome, items[0].Message)
+	}
+}
+
+// Un remoto que sí se deshace sigue saliendo como revertido y sin error.
+func TestRemoteRevertSuccessHasNoError(t *testing.T) {
+	memSys = map[string]string{"r": "0"}
+	rules := []*rule.Rule{memRule("T-R-001", "r", "1", "low", "remote-access", act("r", "1", ""))}
+	ctx := context.Background()
+	items := BuildPlan(ctx, engine.New().Run(ctx, rules, nil), Options{Wave: 1, IncludeRemote: true})
+	x, st := newExecutor(t)
+	x.ArmDeadman = func(string, time.Duration) error { return nil }
+	x.ConfirmRemote = func(time.Duration) bool { return false }
+	x.DeadmanTimeout = time.Minute
+	var revertErr error
+	x.Events = func(e Event) {
+		if e.Kind == "remote-reverted" {
+			revertErr = e.Err
+		}
+	}
+	if _, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items); err != nil {
+		t.Fatal(err)
+	}
+	if revertErr != nil || items[0].Outcome != OutcomeReverted {
+		t.Errorf("err %v, outcome %q", revertErr, items[0].Outcome)
+	}
+}

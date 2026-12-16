@@ -14,6 +14,19 @@ import (
 	"github.com/Ruby570bocadito/adarve/internal/schedule"
 )
 
+// withDeadman conecta al ejecutor la confirmación del acceso remoto y el
+// dead-man switch persistente. Lo usan harden y surface fix: los dos tocan
+// el acceso remoto y deben tener la misma red de seguridad.
+func withDeadman(s report.Style, x *remediate.Executor, storeDir string) {
+	x.ConfirmRemote = confirmRemote(s)
+	x.ArmDeadman = func(id string, t time.Duration) error { return armDeadman(s, storeDir, id, t) }
+	x.DisarmDeadman = func(id string) {
+		if err := disarmDeadman(id, true); err != nil {
+			fmt.Printf("  %s %s\n", s.Dim("·"), s.Dim("La tarea del dead-man switch se retirará sola al vencer el plazo ("+report.Clean(err.Error())+")."))
+		}
+	}
+}
+
 // armDeadman arma el dead-man switch del cambio id. Primero como tarea del
 // sistema (un servicio de systemd o una tarea de SYSTEM del Programador de
 // tareas), que sobrevive al cierre de la sesión y a un reinicio. Si no se
