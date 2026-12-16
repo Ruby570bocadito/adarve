@@ -683,7 +683,7 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
      ["openError", "No pude abrir esa ronda: ", null]].forEach(function (b) {
       if (!S[b[0]]) return;
       out.push(el("div", { class: "banner error", role: "alert" }, [el("span", { class: "ico" }, [icon("warn")]),
-        el("span", { class: "grow", text: b[1] + S[b[0]] + "." }),
+        el("span", { class: "grow", text: b[1] + S[b[0]] + (/[.?!]$/.test(S[b[0]]) ? "" : ".") }),
         b[2] ? el("button", { class: "btn copy", type: "button", text: "Reintentar", onclick: b[2] }) : null,
         el("button", { class: "btn copy", type: "button", text: "Cerrar", onclick: function () { S[b[0]] = ""; render(); } })]));
     });
