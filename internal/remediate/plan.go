@@ -258,17 +258,24 @@ func (x *Executor) Execute(ctx context.Context, m *Manifest, items []*Item) (*Ma
 				x.emit("remote-confirmed", nil, nil)
 			}
 		} else {
-			x.rollbackFiltered(ctx, m, func(e *Entry) bool { return e.RemoteAccess })
+			rerr := x.rollbackFiltered(ctx, m, func(e *Entry) bool { return e.RemoteAccess })
 			msg := "acceso remoto no confirmado a tiempo"
 			if m.DeadmanFired {
 				msg = "el dead-man switch revirtió el cambio antes de la confirmación"
 			}
 			for _, it := range remote {
-				if it.Outcome == OutcomeVerified {
-					it.Outcome, it.Message = OutcomeReverted, msg
+				if it.Outcome != OutcomeVerified {
+					continue
 				}
+				if m.pending(func(e *Entry) bool { return e.RemoteAccess && e.RuleID == it.Rule.ID }) > 0 {
+					// No se dice "revertido" si no lo está: el dead-man switch
+					// sigue armado y lo reintenta, y adarve rollback también.
+					it.Outcome, it.Message = OutcomeFailed, msg+"; NO se pudo deshacer del todo: el dead-man switch lo reintentará (o usa adarve rollback "+m.ID+")"
+					continue
+				}
+				it.Outcome, it.Message = OutcomeReverted, msg
 			}
-			x.emit("remote-reverted", nil, nil)
+			x.emit("remote-reverted", nil, rerr)
 		}
 		// Confirmado o deshecho: el dead-man switch ya no hace falta. Si algo
 		// no se pudo deshacer, sigue armado y lo reintenta al vencer el plazo
@@ -360,7 +367,13 @@ func (x *Executor) applyItem(ctx context.Context, m *Manifest, it *Item, remote 
 		}
 		e.Applied = true
 		done = append(done, e)
-		_ = m.saveMerged()
+		// La entrada (con Attempted y el estado previo) ya está en disco desde
+		// antes de aplicar, y rollback no depende de Applied: si este guardado
+		// falla, deshacer sigue siendo posible. Se avisa en changes.log, y el
+		// siguiente paso no se aplicará porque su registro previo fallaría.
+		if err := m.saveMerged(); err != nil {
+			m.store.Log(m.ID, it.Rule.ID, "save-failed", err.Error())
+		}
 	}
 	if len(done) == 0 {
 		it.Outcome, it.Message = OutcomeNothing, "no había nada que cambiar"
@@ -416,9 +429,10 @@ func (x *Executor) revert(ctx context.Context, m *Manifest, entries []*Entry) er
 // rollbackFiltered revierte el acceso remoto no confirmado. Si no se puede
 // tomar el bloqueo del cambio, revierte igualmente: dejar el acceso remoto
 // cambiado y sin confirmar es peor que competir con el dead-man switch (las
-// restauraciones son idempotentes).
-func (x *Executor) rollbackFiltered(ctx context.Context, m *Manifest, filter func(*Entry) bool) {
-	_ = rollback(ctx, m, filter, true)
+// restauraciones son idempotentes). Devuelve los errores para que quien
+// llama no anuncie como deshecho lo que no lo está.
+func (x *Executor) rollbackFiltered(ctx context.Context, m *Manifest, filter func(*Entry) bool) error {
+	return rollback(ctx, m, filter, true)
 }
 
 func restoreEntry(ctx context.Context, e *Entry) error {

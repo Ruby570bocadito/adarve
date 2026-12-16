@@ -142,6 +142,10 @@ main { padding-bottom: 40px; }
 .banner .ico { color: var(--warning-text); flex: none; display: flex; }
 .banner.info .ico { color: var(--moon); }
 .banner .grow { flex: 1; }
+.banner.error .ico { color: var(--critical); }
+.failed { padding: 24px; text-align: center; color: var(--ink-2); }
+.failed p { margin: 0 0 12px; }
+.failed b { color: var(--critical); }
 section { margin-top: var(--gap); }
 .card { background: var(--surface); border-radius: 8px; padding: 20px; min-width: 0; }
 .card h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; color: var(--ink); display: flex; align-items: baseline; gap: 8px; }
@@ -435,7 +439,15 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
 
   var S = { info: null, reports: [], report: null, reportId: "", latestId: "", plan: { wave: 1, items: null, loading: false },
     changes: null, exceptions: null, schedule: null, surface: null, surfaceLoading: false, showLocal: false, scanning: false, tab: "panel", error: "",
-    sim: 0, tramo: "", heights: {} };
+    sim: 0, tramo: "", heights: {},
+    // Errores de cada vista: se muestran donde iban los datos, con un botón
+    // para reintentar. Un error nunca se convierte en una lista vacía.
+    changesError: "", exceptionsError: "", surfaceError: "", scanError: "", openError: "" };
+  // Una ronda puede tardar hasta el límite del servidor (15 minutos): se dice
+  // la verdad en lugar de prometer segundos.
+  var SCAN_TIME = "Suele tardar menos de un minuto; en equipos grandes, algunos más.";
+  var SCAN_WAIT = "Haciendo la ronda: reviso el equipo sin tocar nada. " + SCAN_TIME;
+  var STALE_MS = 3600 * 1000; // a partir de una hora se propone otra ronda
 
   // ---- Utilidades ----
   function el(tag, attrs, children) {
@@ -515,12 +527,22 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
     document.body.appendChild(t);
     setTimeout(function () { t.remove(); }, 5000);
   }
+  // failBox ocupa el lugar de los datos que no se pudieron cargar.
+  function failBox(what, msg, retry) {
+    return el("div", { class: "failed", role: "alert" }, [
+      el("p", null, [el("b", { text: what + ". " }), msg]),
+      retry ? el("button", { class: "btn", type: "button", text: "Reintentar", onclick: retry }) : null]);
+  }
   function busy(on) { document.getElementById("progress").classList.toggle("on", !!on); }
   function sudoWhere() { return S.info.family === "windows" ? "un PowerShell como administrador" : "una terminal con sudo"; }
 
   function api(path, opts) {
     opts = opts || {};
-    return fetch(path, { method: opts.method || "GET", headers: { "X-Adarve-Request": "1" }, credentials: "same-origin", cache: "no-store" }).then(function (r) {
+    return fetch(path, { method: opts.method || "GET", headers: { "X-Adarve-Request": "1" }, credentials: "same-origin", cache: "no-store" }).catch(function () {
+      // fetch solo falla así cuando no hay servidor: el texto del navegador
+      // ("Failed to fetch") no le dice nada a nadie.
+      throw new Error("se perdió la conexión con la consola. ¿Sigue abierta la terminal con " + CLI + " ui?");
+    }).then(function (r) {
       if (r.status === 401) throw new Error("la sesión no es válida o ha caducado. Abre de nuevo la dirección que muestra \"" + CLI + " ui\" en la terminal");
       return r.json().catch(function () { return {}; }).then(function (body) {
         if (!r.ok) throw new Error(body.error || ("HTTP " + r.status));
@@ -574,58 +596,63 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
 
   function scan() {
     if (S.scanning) return;
-    S.scanning = true; scanBtn.disabled = true; busy(true);
+    S.scanning = true; S.scanError = ""; scanBtn.disabled = true; busy(true);
     if (!S.report) render();
     api("/api/scan", { method: "POST" }).then(function (res) {
       S.report = res.report; S.reportId = res.id; S.latestId = res.id;
-      S.plan.items = null; S.sim = 0;
+      S.plan.items = null; S.plan.error = ""; S.sim = 0;
       return api("/api/reports").then(function (list) { S.reports = list; });
     }).then(function () {
       toast("Ronda terminada: " + scoreText(S.report.score) + ".");
       if (S.tab === "plan") loadPlan(S.plan.wave);
-    }).catch(function (e) { toast("No pude hacer la ronda: " + e.message); })
+    }).catch(function (e) { S.scanError = e.message; })
       .then(function () { S.scanning = false; scanBtn.disabled = false; busy(false); render(); });
   }
 
   function openReport(id) {
-    busy(true);
+    busy(true); S.openError = "";
     return api("/api/reports/" + encodeURIComponent(id)).then(function (rep) {
       S.report = rep; S.reportId = id; S.sim = 0; render();
-    }).catch(function (e) { toast("No se pudo abrir la ronda: " + e.message); }).then(function () { busy(false); });
+    }).catch(function (e) { S.openError = e.message; render(); }).then(function () { busy(false); });
   }
 
   function loadPlan(wave) {
-    S.plan.wave = wave; S.plan.loading = true; S.plan.items = null; busy(true); render();
+    S.plan.wave = wave; S.plan.loading = true; S.plan.items = null; S.plan.error = ""; busy(true); render();
     api("/api/plan?wave=" + wave).then(function (items) { S.plan.items = items; })
-      .catch(function (e) { S.plan.items = []; S.plan.error = e.message; toast("No se pudo calcular el plan: " + e.message); })
+      .catch(function (e) { S.plan.error = e.message; })
       .then(function () { S.plan.loading = false; busy(false); render(); });
   }
   function loadSurface() {
-    S.surfaceLoading = true; busy(true); render();
+    S.surfaceLoading = true; S.surfaceError = ""; busy(true); render();
     api("/api/surface").then(function (r) { S.surface = r; })
-      .catch(function (e) { toast("No se pudieron revisar las puertas: " + e.message); })
+      .catch(function (e) { S.surfaceError = e.message; })
       .then(function () { S.surfaceLoading = false; busy(false); render(); });
   }
   function loadSchedule() {
-    api("/api/schedule").then(function (x) { S.schedule = x; render(); }).catch(function (e) { S.schedule = { status: { detail: e.message }, runs: [] }; render(); toast(e.message); });
+    api("/api/schedule").then(function (x) { S.schedule = x; render(); }).catch(function (e) { S.schedule = { status: { detail: e.message }, runs: [] }; render(); });
   }
   function loadChanges() {
-    api("/api/changes").then(function (c) { S.changes = c; render(); }).catch(function (e) { S.changes = []; toast(e.message); });
+    S.changesError = "";
+    api("/api/changes").then(function (c) { S.changes = c; }).catch(function (e) { S.changesError = e.message; }).then(render);
   }
   function loadExceptions() {
-    api("/api/exceptions").then(function (x) { S.exceptions = x; render(); }).catch(function (e) { S.exceptions = []; toast(e.message); });
+    S.exceptionsError = "";
+    api("/api/exceptions").then(function (x) { S.exceptions = x; }).catch(function (e) { S.exceptionsError = e.message; }).then(render);
   }
 
   // ---- Render ----
   var app = document.getElementById("app");
   function render() {
     app.textContent = "";
-    if (S.error) { app.appendChild(el("div", { class: "loading" }, [el("p", { text: S.error })])); return; }
+    if (S.error) { app.appendChild(failBox("No puedo hablar con " + BRAND, S.error, function () { S.error = ""; start(); })); return; }
     if (!S.info) { app.appendChild(loadingBox("Subiendo al adarve…")); return; }
     app.appendChild(pageHead());
     if (!S.report) {
-      app.appendChild(S.scanning ? loadingBox("Haciendo la ronda: reviso el equipo sin tocar nada. Tarda unos segundos.") :
-        el("div", { class: "card empty", style: "margin-top:18px" }, [el("p", { text: "Todavía no he hecho ninguna ronda en este equipo." }),
+      if (S.scanning) app.appendChild(loadingBox(SCAN_WAIT));
+      else if (S.scanError) app.appendChild(el("div", { class: "card", style: "margin-top:18px" }, [failBox("No pude hacer la ronda", S.scanError, function () { scan(); })]));
+      else if (S.openError) app.appendChild(el("div", { class: "card", style: "margin-top:18px" }, [failBox("No pude abrir la última ronda", S.openError, function () { openReport(S.latestId); })]));
+      else app.appendChild(el("div", { class: "card empty", style: "margin-top:18px" }, [el("p", { text: "Todavía no he hecho ninguna ronda en este equipo." }),
+          el("p", { class: "note", text: "La ronda solo lee: no cambia nada en el equipo. " + SCAN_TIME }),
           el("button", { class: "btn primary", type: "button", text: "Hacer la primera ronda", onclick: function () { scan(); } })]));
       return;
     }
@@ -650,6 +677,22 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
 
   function banners() {
     var out = [], r = S.report, sc = r.score;
+    // Los fallos de la ronda y de abrir una ronda se quedan a la vista hasta
+    // que se cierran o se resuelven: un aviso de cinco segundos se pierde.
+    [["scanError", "No pude hacer la ronda: ", function () { scan(); }],
+     ["openError", "No pude abrir esa ronda: ", null]].forEach(function (b) {
+      if (!S[b[0]]) return;
+      out.push(el("div", { class: "banner error", role: "alert" }, [el("span", { class: "ico" }, [icon("warn")]),
+        el("span", { class: "grow", text: b[1] + S[b[0]] + "." }),
+        b[2] ? el("button", { class: "btn copy", type: "button", text: "Reintentar", onclick: b[2] }) : null,
+        el("button", { class: "btn copy", type: "button", text: "Cerrar", onclick: function () { S[b[0]] = ""; render(); } })]));
+    });
+    // Sin ronda reciente no se lanza una sola al abrir: se propone.
+    if (!S.scanning && S.reportId && S.reportId === S.latestId && Date.now() - new Date(r.finished_at).getTime() > STALE_MS) {
+      out.push(el("div", { class: "banner info" }, [el("span", { class: "ico" }, [icon("info")]),
+        el("span", { class: "grow", text: "La última ronda fue " + ago(r.finished_at) + ": puede que el equipo haya cambiado desde entonces. " + SCAN_TIME }),
+        el("button", { class: "btn copy", type: "button", text: "Hacer la ronda ahora", onclick: function () { scan(); } })]));
+    }
     if (S.reportId && S.latestId && S.reportId !== S.latestId) {
       out.push(el("div", { class: "banner info" }, [el("span", { class: "ico" }, [icon("info")]),
         el("span", { class: "grow", text: "Estás viendo una ronda anterior (" + fmtDate(r.finished_at) + ")." }),
@@ -982,7 +1025,11 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
     var head = el("div", { style: "display:flex;flex-wrap:wrap;gap:12px;align-items:center" }, [seg,
       el("span", { class: "note", style: "margin:0", text: "Es una simulación: calcular el plan no cambia nada en el equipo." })]);
     var body = [head];
-    if (S.plan.loading || S.plan.items === null) {
+    if (S.plan.loading) {
+      body.push(loadingBox("Calculando el plan: reviso cada brecha y leo el estado actual…"));
+    } else if (S.plan.error) {
+      body.push(failBox("No pude calcular el plan", S.plan.error, function () { loadPlan(S.plan.wave); }));
+    } else if (S.plan.items === null) {
       body.push(loadingBox("Calculando el plan: reviso cada brecha y leo el estado actual…"));
     } else {
       var items = S.plan.items, planned = items.filter(function (i) { return i.status === "planned"; });
@@ -1077,8 +1124,14 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
     var again = el("button", { class: "btn copy", type: "button", text: "Volver a revisar", disabled: S.surfaceLoading ? "disabled" : null, onclick: function () { loadSurface(); } });
     if (!sf) {
       app.appendChild(el("section", null, [card("Puertas", [S.surfaceLoading ? loadingBox("Revisando las puertas: puertos, firewall, recursos compartidos y administradores…") :
-        el("p", { class: "empty", text: "No he podido revisar las puertas." })], again)]));
+        failBox("No pude revisar las puertas", S.surfaceError || "sin respuesta del análisis", function () { loadSurface(); })])]));
       return;
+    }
+    if (S.surfaceError && !S.surfaceLoading) {
+      // Hay un análisis anterior en pantalla: se dice que no es el de ahora.
+      app.appendChild(el("div", { class: "banner error", role: "alert" }, [el("span", { class: "ico" }, [icon("warn")]),
+        el("span", { class: "grow", text: "No pude repetir el análisis (" + S.surfaceError + "): lo que ves es el anterior." }),
+        el("button", { class: "btn copy", type: "button", text: "Reintentar", onclick: function () { loadSurface(); } })]));
     }
     var gates = gatesOf(sf);
     var open = gates.filter(function (g) { return g.access === 0; }), limited = gates.filter(function (g) { return g.access === 1; }),
@@ -1266,7 +1319,8 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
       el("p", { class: "note", text: "Guardo las últimas rondas en " + S.info.reports_dir + "." })], el("span", { text: plural(rows.length, "ronda", "rondas") }))]));
 
     var changes;
-    if (S.changes === null) changes = loadingBox("Cargando…");
+    if (S.changesError) changes = failBox("No pude leer las reparaciones", S.changesError, loadChanges);
+    else if (S.changes === null) changes = loadingBox("Cargando…");
     else if (!S.changes.length) changes = el("p", { class: "empty", text: "Todavía no he reparado nada en este equipo." });
     else {
       var t2 = el("table", null, [el("thead", null, [el("tr", null, ["Reparación", "Fecha", "Ola", "Estado", "Verificados", "Fallidos", "Deshechos"].map(function (h, i) {
@@ -1291,7 +1345,8 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
     var body;
     var titles = {};
     (S.report.results || []).forEach(function (x) { titles[x.rule.id] = x.rule.title; });
-    if (S.exceptions === null) body = loadingBox("Cargando…");
+    if (S.exceptionsError) body = failBox("No pude leer las excepciones", S.exceptionsError, loadExceptions);
+    else if (S.exceptions === null) body = loadingBox("Cargando…");
     else if (!S.exceptions.length) body = el("p", { class: "empty", text: "No hay excepciones. Úsalas para aceptar por escrito una brecha que tiene un buen motivo." });
     else {
       var t = el("table", null, [el("thead", null, [el("tr", null, ["Control", "Vigencia", "Responsable", "Equipos", "Motivo"].map(function (h) { return el("th", { text: h }); }))])]);
@@ -1312,24 +1367,25 @@ footer { color: var(--muted); font-size: 12.5px; padding: 28px 0 8px; }
   }
 
   // ---- Arranque ----
-  route();
-  busy(true);
-  Promise.all([api("/api/state"), api("/api/reports")]).then(function (res) {
-    S.info = res[0]; S.reports = res[1];
-    document.title = BRAND + " · " + S.info.hostname;
-    var last = S.reports[S.reports.length - 1];
-    // Sin rondas recientes (última hora) se hace una al abrir.
-    if (!last || Date.now() - new Date(last.finished_at).getTime() > 3600 * 1000) {
-      // Se hace la ronda y se cargan a la vez los datos de la pestaña abierta
-      // (el servidor los sirve en cuanto termina).
-      busy(false); scan(); route(); return;
-    }
-    S.latestId = last.id;
-    return openReport(last.id).then(function () { route(); });
-  }).catch(function (e) {
-    S.error = "No puedo hablar con " + BRAND + ": " + e.message + ". ¿Sigue abierta la terminal con " + CLI + " ui?";
-    render();
-  }).then(function () { busy(false); });
+  // Abrir la consola nunca lanza una ronda por su cuenta: escanear lee el
+  // equipo entero y puede tardar. Sin rondas, o con la última antigua, se
+  // propone con un botón (ver render y banners).
+  function start() {
+    route();
+    busy(true);
+    Promise.all([api("/api/state"), api("/api/reports")]).then(function (res) {
+      S.info = res[0]; S.reports = res[1];
+      document.title = BRAND + " · " + S.info.hostname;
+      var last = S.reports[S.reports.length - 1];
+      if (!last) { route(); return; }
+      S.latestId = last.id;
+      return openReport(last.id).then(function () { route(); });
+    }).catch(function (e) {
+      S.error = e.message;
+      render();
+    }).then(function () { busy(false); });
+  }
+  start();
 })();
 </script>
 </body>

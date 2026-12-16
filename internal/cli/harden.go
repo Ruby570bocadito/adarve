@@ -172,13 +172,7 @@ func runHarden(f hardenFlags) error {
 		DeadmanTimeout: f.confirmTimeout,
 	}
 	if !f.noDeadman {
-		x.ConfirmRemote = confirmRemote(s)
-		x.ArmDeadman = func(id string, t time.Duration) error { return armDeadman(s, store.Dir, id, t) }
-		x.DisarmDeadman = func(id string) {
-			if err := disarmDeadman(id, true); err != nil {
-				fmt.Printf("  %s %s\n", s.Dim("·"), s.Dim("La tarea del dead-man switch se retirará sola al vencer el plazo ("+report.Clean(err.Error())+")."))
-			}
-		}
+		withDeadman(s, x, store.Dir)
 	}
 	fmt.Println()
 	m, err := x.Execute(ctx, store.NewManifest(info.Hostname, prof.ID, version.Version, f.wave), items)
@@ -299,7 +293,7 @@ func hardenEvents(s report.Style) func(remediate.Event) {
 			fmt.Printf("  %s %s %s\n", s.Green(report.Sym("✓")), s.Cyan(fmt.Sprintf("%-13s", e.Item.Rule.ID)), e.Item.Rule.Title)
 		case "failed":
 			fmt.Printf("  %s %s %s\n", s.Red(report.Sym("✗")), s.Cyan(fmt.Sprintf("%-13s", e.Item.Rule.ID)), e.Item.Rule.Title)
-			fmt.Printf("  %s %s\n", strings.Repeat(" ", 15), s.Red("error: "+report.Clean(e.Item.Message)+" (revertido)"))
+			fmt.Printf("  %s %s\n", strings.Repeat(" ", 15), s.Red("error: "+report.Clean(e.Item.Message)))
 		case "not-effective":
 			fmt.Printf("  %s %s %s\n", s.Yellow("↺"), s.Cyan(fmt.Sprintf("%-13s", e.Item.Rule.ID)), e.Item.Rule.Title)
 			fmt.Printf("  %s %s\n", strings.Repeat(" ", 15), s.Yellow(report.Clean(e.Item.Message)))
@@ -313,6 +307,11 @@ func hardenEvents(s report.Style) func(remediate.Event) {
 		case "remote-confirmed":
 			fmt.Printf("  %s Acceso remoto confirmado: se mantienen los cambios.\n", s.Green(report.Sym("✓")))
 		case "remote-reverted":
+			if e.Err != nil {
+				fmt.Printf("  %s %s\n", s.Red(report.Sym("✗")), s.Red("Acceso remoto no confirmado y NO se pudo deshacer del todo: "+report.Clean(e.Err.Error())))
+				fmt.Printf("    %s\n", s.Red("El dead-man switch sigue armado y lo reintentará; también puedes usar adarve rollback."))
+				return
+			}
 			fmt.Printf("  %s Acceso remoto no confirmado: cambios revertidos.\n", s.Yellow("↺"))
 		}
 	}
