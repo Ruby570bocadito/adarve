@@ -3,7 +3,6 @@ package rules_test
 import (
 	"encoding/json"
 	"os"
-	"regexp"
 	"testing"
 
 	"github.com/Ruby570bocadito/adarve/internal/probes"
@@ -109,38 +108,12 @@ func TestSchemaActionTypes(t *testing.T) {
 	}
 }
 
-// Los controles de use_pty: LNX-AUTH-006 (sudo clásico) busca la opción y
-// LNX-AUTH-009 (sudo-rs, donde está activada por defecto) busca que alguien
-// la desactive. Las dos se evalúan línea a línea, sin los comentarios.
-func TestSudoPTYPatterns(t *testing.T) {
+// Cada sudo tiene sus controles: el clásico y sudo-rs no comparten opciones ni
+// valores por defecto.
+func TestSudoRequirements(t *testing.T) {
 	c := rule.NewCatalog()
 	if err := c.LoadFS(rules.FS, "rules/"); err != nil {
 		t.Fatalf("carga: %v", err)
-	}
-	pattern := func(id string) *regexp.Regexp {
-		r := c.Rule(id)
-		if r == nil {
-			t.Fatalf("no existe %s", id)
-		}
-		return regexp.MustCompile(r.Check.Params["pattern"].(string))
-	}
-	enable, disable := pattern("LNX-AUTH-006"), pattern("LNX-AUTH-009")
-	for line, want := range map[string][2]bool{ // [activa use_pty, lo desactiva]
-		"Defaults use_pty":                        {true, false},
-		"Defaults\tenv_reset, use_pty":            {true, false},
-		"Defaults !use_pty":                       {false, true},
-		"Defaults ! use_pty":                      {false, true},
-		"Defaults env_reset,!use_pty":             {false, true},
-		"Defaults env_reset, timestamp_timeout=5": {false, false},
-		"Defaults:alice !use_pty":                 {false, false}, // por usuario: fuera del alcance de ambos controles
-		"Defaults use_ptyx":                       {false, false},
-	} {
-		if got := enable.MatchString(line); got != want[0] {
-			t.Errorf("LNX-AUTH-006 con %q: %v, quiero %v", line, got, want[0])
-		}
-		if got := disable.MatchString(line); got != want[1] {
-			t.Errorf("LNX-AUTH-009 con %q: %v, quiero %v", line, got, want[1])
-		}
 	}
 	if r := c.Rule("LNX-AUTH-006"); r.MissingRequirement([]string{"linux", "sudo-rs"}) == "" {
 		t.Error("LNX-AUTH-006 no debe aplicarse con sudo-rs")
@@ -177,13 +150,15 @@ func TestRuleSchemaMatchesCode(t *testing.T) {
 		Defs struct {
 			Action struct {
 				Properties struct {
-					Type enum `json:"type"`
+					Type enum            `json:"type"`
+					When json.RawMessage `json:"when"`
 				} `json:"properties"`
 			} `json:"action"`
 			Check struct {
 				Properties struct {
-					Probe enum `json:"probe"`
-					Op    enum `json:"op"`
+					Probe enum            `json:"probe"`
+					Op    enum            `json:"op"`
+					When  json.RawMessage `json:"when"`
 				} `json:"properties"`
 			} `json:"check"`
 		} `json:"$defs"`
@@ -229,11 +204,14 @@ func TestRuleSchemaMatchesCode(t *testing.T) {
 		actions[k] = true
 	}
 	same("action.type", set(s.Defs.Action.Properties.Type.Enum), actions)
+	if s.Defs.Action.Properties.When == nil || s.Defs.Check.Properties.When == nil {
+		t.Error("el esquema no declara when en las comprobaciones o en las acciones")
+	}
 }
 
 // El paquete de referencia de testdata/v1 usa toda la sintaxis del formato
 // de reglas v1 (perfil propio que hereda del oficial, requires, referencias,
-// all/any anidados, default, each, on_missing, acciones y safety). Los
+// all/any anidados, default, each, on_missing, when, acciones y safety). Los
 // paquetes de los usuarios (rules.d) deben seguir cargando en toda la 1.x:
 // si este test falla, el cambio en el código los rompe (ver docs/16).
 func TestRulePackV1Reference(t *testing.T) {
@@ -247,8 +225,8 @@ func TestRulePackV1Reference(t *testing.T) {
 	for _, err := range c.Validate(probes.KnownSet(), remediate.ValidateAction) {
 		t.Error(err)
 	}
-	r1, r2, r3 := c.Rule("EMP-LNX-001"), c.Rule("EMP-LNX-002"), c.Rule("EMP-WIN-001")
-	if r1 == nil || r2 == nil || r3 == nil {
+	r1, r2, r3, r4 := c.Rule("EMP-LNX-001"), c.Rule("EMP-LNX-002"), c.Rule("EMP-WIN-001"), c.Rule("EMP-WIN-002")
+	if r1 == nil || r2 == nil || r3 == nil || r4 == nil {
 		t.Fatal("faltan reglas del paquete de referencia")
 	}
 	if len(r1.Requires) != 1 || r1.Requires[0] != "sudo-classic" || !r1.Check.HasDefault || r1.Check.Probe != "sysctl" ||
@@ -264,10 +242,28 @@ func TestRulePackV1Reference(t *testing.T) {
 	if r3.Check.Each != "all" || r3.Check.OnMissing != "na" || r3.Remediation.Safety != "remote-access" || r3.Remediation.GPO == "" {
 		t.Errorf("EMP-WIN-001 mal leída: %+v", r3)
 	}
+	if ch, a := r4.Check.Any, r4.Remediation.Actions; len(ch) != 2 || len(ch[0].When) != 1 || ch[1].When[0] != "!windows-build-22621" ||
+		len(a) != 2 || a[0].When[0] != "windows-build-22621" || a[1].When[0] != "!windows-build-22621" || a[1].Params["when"] != nil {
+		t.Errorf("EMP-WIN-002 (when) mal leída: %+v", r4)
+	}
 	if !c.Lineage("empresa-linux")["linux-server-l1"] {
 		t.Error("el perfil propio debe heredar del oficial linux-server-l1")
 	}
 	if n := len(c.Select([]string{"linux-ubuntu", "linux-debian", "linux"}, "empresa-linux")); n <= 2 {
 		t.Errorf("empresa-linux debe incluir sus reglas y las heredadas, tiene %d", n)
+	}
+}
+
+// Sin sus parámetros declarados, una errata en la regla pasaría el lint.
+func TestEveryProbeDeclaresItsParams(t *testing.T) {
+	for name := range probes.Known {
+		if _, ok := rule.ProbeParams[name]; !ok {
+			t.Errorf("falta %s en rule.ProbeParams", name)
+		}
+	}
+	for name := range rule.ProbeParams {
+		if probes.Known[name] == "" {
+			t.Errorf("%s está en rule.ProbeParams y ya no existe", name)
+		}
 	}
 }

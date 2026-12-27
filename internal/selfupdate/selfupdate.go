@@ -15,6 +15,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -26,9 +27,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -183,14 +186,13 @@ func (s Source) Download(ctx context.Context, tag string) (binPath, tmpDir strin
 		return "", "", false, fmt.Errorf("versión %q no válida", tag)
 	}
 	asset := AssetName(runtime.GOOS, runtime.GOARCH)
-	tmpDir, err = os.MkdirTemp("", "adarve-update-")
+	dir, err := os.MkdirTemp("", "adarve-update-")
 	if err != nil {
 		return "", "", false, err
 	}
 	defer func() {
-		if err != nil {
-			os.RemoveAll(tmpDir)
-			tmpDir = ""
+		if err != nil { // tmpDir ya está vacío: lo ha hecho el return
+			os.RemoveAll(dir)
 		}
 	}()
 
@@ -216,7 +218,7 @@ func (s Source) Download(ctx context.Context, tag string) (binPath, tmpDir strin
 		return "", "", false, fmt.Errorf("checksums.txt no contiene %s", asset)
 	}
 
-	archive := filepath.Join(tmpDir, asset)
+	archive := filepath.Join(dir, asset)
 	f, err := os.Create(archive)
 	if err != nil {
 		return "", "", false, err
@@ -235,13 +237,16 @@ func (s Source) Download(ctx context.Context, tag string) (binPath, tmpDir strin
 	if runtime.GOOS == "windows" {
 		exe = "adarve.exe"
 	}
-	binPath = filepath.Join(tmpDir, exe+".new")
+	binPath = filepath.Join(dir, exe+".new")
 	if strings.HasSuffix(asset, ".zip") {
 		err = extractZip(archive, exe, binPath)
 	} else {
 		err = extractTarGz(archive, exe, binPath)
 	}
-	return binPath, tmpDir, signed, err
+	if err != nil {
+		return "", "", false, err
+	}
+	return binPath, dir, signed, nil
 }
 
 // ParseChecksums interpreta un checksums.txt ("<sha256>  <fichero>").
@@ -313,11 +318,11 @@ func writeExec(dst string, r io.Reader) error {
 	return out.Close()
 }
 
-// Apply sustituye el ejecutable actual por newBin.
+// Apply sustituye el ejecutable actual por newBin, que debe ser la versión tag.
 // En Linux el reemplazo es atómico (rename). En Windows un ejecutable en uso
 // no se puede sobrescribir pero sí renombrar: se mueve a .old y se borra en
 // el siguiente arranque (CleanupOld).
-func Apply(newBin string) error {
+func Apply(newBin, tag string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -325,16 +330,26 @@ func Apply(newBin string) error {
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
+	return replace(exe, newBin, tag)
+}
+
+func replace(exe, newBin, tag string) error {
 	dir := filepath.Dir(exe)
-	staged := filepath.Join(dir, "."+filepath.Base(exe)+".new")
+	staged := filepath.Join(dir, ".new-"+filepath.Base(exe))
+	defer os.Remove(staged) // si algo falla: al terminar bien ya no está
 	if err := copyFile(newBin, staged); err != nil {
 		return fmt.Errorf("no se pudo escribir en %s (¿permisos de administrador?): %w", dir, err)
 	}
+	// Con una umask restrictiva (077) solo root podría ejecutar Adarve.
+	if err := os.Chmod(staged, 0o755); err != nil {
+		return err
+	}
+	if err := checkVersion(staged, tag); err != nil {
+		return err
+	}
 	if runtime.GOOS == "windows" {
-		old := exe + ".old"
-		os.Remove(old)
+		old := oldName(exe)
 		if err := os.Rename(exe, old); err != nil {
-			os.Remove(staged)
 			return err
 		}
 		if err := os.Rename(staged, exe); err != nil {
@@ -344,6 +359,39 @@ func Apply(newBin string) error {
 		return nil
 	}
 	return os.Rename(staged, exe)
+}
+
+// checkVersion pregunta su versión al ejecutable descargado. La firma prueba
+// que lo publicó Adarve, pero no cuál es: un espejo puede servir una versión
+// antigua, bien firmada, con la etiqueta de la nueva. Se ejecuta junto al
+// actual porque en la carpeta temporal puede estar prohibido (noexec).
+func checkVersion(bin, tag string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "version", "--short").Output()
+	if err != nil {
+		return fmt.Errorf("la versión descargada no funciona en este equipo (%w): se mantiene la instalada", err)
+	}
+	if got := strings.TrimSpace(string(out)); strings.TrimPrefix(got, "v") != strings.TrimPrefix(tag, "v") {
+		return fmt.Errorf("se pidió la versión %s, pero la descarga contiene la %q: se mantiene la instalada", tag, got)
+	}
+	return nil
+}
+
+// oldName es el nombre con el que se aparta exe en Windows. El que se apartó
+// la vez anterior puede seguir en uso (una consola abierta desde entonces) y no
+// se puede borrar ni sustituir: en ese caso, otro nombre.
+func oldName(exe string) string {
+	for i := 1; ; i++ {
+		name := exe + ".old"
+		if i > 1 {
+			name += strconv.Itoa(i)
+		}
+		os.Remove(name)
+		if _, err := os.Lstat(name); err != nil {
+			return name
+		}
+	}
 }
 
 // InstallDirWritable comprueba si se puede escribir junto al ejecutable
@@ -367,10 +415,19 @@ func InstallDirWritable() (string, error) {
 	return dir, nil
 }
 
-// CleanupOld elimina el ejecutable anterior que deja Apply en Windows.
+// CleanupOld elimina los ejecutables anteriores que deja Apply en Windows.
 func CleanupOld() {
 	if exe, err := os.Executable(); err == nil {
-		os.Remove(exe + ".old")
+		cleanupOld(exe)
+	}
+}
+
+func cleanupOld(exe string) {
+	entries, _ := os.ReadDir(filepath.Dir(exe))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), filepath.Base(exe)+".old") {
+			os.Remove(filepath.Join(filepath.Dir(exe), e.Name()))
+		}
 	}
 }
 
@@ -383,71 +440,49 @@ func copyFile(src, dst string) error {
 	return writeExec(dst, in)
 }
 
-// Newer indica si latest es una versión posterior a current. Las versiones
-// de desarrollo ("dev") nunca se consideran anteriores.
-func Newer(latest, current string) bool {
-	l, okL := parseSemver(latest)
-	c, okC := parseSemver(current)
-	if !okL || !okC {
-		return false
-	}
-	for i := 0; i < 3; i++ {
-		if l[i] != c[i] {
-			return l[i] > c[i]
-		}
-	}
-	// Misma versión: una final es posterior a una pre-release.
-	return l[3] == 0 && c[3] == 1
-}
-
-// parseSemver devuelve [mayor, menor, parche, esPrerelease].
-func parseSemver(v string) ([4]int, bool) {
-	var out [4]int
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if i := strings.IndexAny(v, "-+"); i >= 0 {
-		if v[i] == '-' {
-			out[3] = 1
-		}
-		v = v[:i]
-	}
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return out, false
-	}
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil {
-			return out, false
-		}
-		out[i] = n
-	}
-	return out, true
-}
-
 var reTag = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$`)
 
 // ValidTag indica si tag es una etiqueta de versión (v1.2.3 o v1.2.3-rc.1).
 // La etiqueta forma parte de las URLs de descarga: nada más se admite.
 func ValidTag(tag string) bool { return reTag.MatchString(tag) }
 
-// IsRelease indica si v es una versión publicada (semver) y no una
-// compilación de desarrollo ("dev", "dev-abc1234"…).
-func IsRelease(v string) bool {
-	_, ok := parseSemver(v)
-	return ok
+// IsRelease indica si v es una versión publicada y no una compilación de
+// desarrollo: "dev" o lo que da git describe entre dos versiones
+// (v0.4.3-57-g021bf5c, v1.0.0-dirty), que es posterior a la etiqueta.
+func IsRelease(v string) bool { return ValidTag(v) && !strings.HasSuffix(v, "-dirty") }
+
+// Compare devuelve -1, 0 o 1 según a sea anterior, igual o posterior a b, en el
+// orden de semver. ok es false si alguna no es una versión publicada.
+func Compare(a, b string) (c int, ok bool) {
+	if !IsRelease(a) || !IsRelease(b) {
+		return 0, false
+	}
+	numA, preA, _ := strings.Cut(strings.TrimPrefix(a, "v"), "-")
+	numB, preB, _ := strings.Cut(strings.TrimPrefix(b, "v"), "-")
+	if c := comparePart(numA, numB); c != 0 {
+		return c, true
+	}
+	if preA == "" || preB == "" {
+		// La final es posterior a sus pre-releases.
+		return cmp.Compare(len(preB), len(preA)), true
+	}
+	return comparePart(preA, preB), true
 }
 
-// Compare devuelve -1, 0 o 1 según a sea anterior, igual o posterior a b
-// (las pre-releases son anteriores a la final). ok es false si alguna no es
-// una versión.
-func Compare(a, b string) (c int, ok bool) {
-	switch {
-	case !IsRelease(a) || !IsRelease(b):
-		return 0, false
-	case Newer(a, b):
-		return 1, true
-	case Newer(b, a):
-		return -1, true
-	}
-	return 0, true
+// comparePart compara trozo a trozo lo que separan los puntos: los números como
+// números (rc.10 es posterior a rc.9) y siempre anteriores a las palabras.
+func comparePart(a, b string) int {
+	return slices.CompareFunc(strings.Split(a, "."), strings.Split(b, "."), func(x, y string) int {
+		n, errN := strconv.Atoi(x)
+		m, errM := strconv.Atoi(y)
+		switch {
+		case errN == nil && errM == nil:
+			return cmp.Compare(n, m)
+		case errN == nil:
+			return -1
+		case errM == nil:
+			return 1
+		}
+		return strings.Compare(x, y)
+	})
 }

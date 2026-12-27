@@ -1,6 +1,6 @@
 # adarve.exceptions/v1 · exceptions.File · yaml
 # excepciones (exceptions.yaml)
-# Generado por internal/compat (go test ./internal/compat -update). Ver docs/16-formatos-y-compatibilidad.md.
+# Generado por internal/compat (go test ./internal/compat -update). Ver docs/formatos.md.
 exceptions: lista
 exceptions[].created: texto
 exceptions[].expires: texto

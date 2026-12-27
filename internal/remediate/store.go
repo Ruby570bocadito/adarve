@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/Ruby570bocadito/adarve/internal/probes"
 	"github.com/Ruby570bocadito/adarve/pkg/rule"
 )
 
@@ -46,6 +46,35 @@ type Entry struct {
 	Error      string `json:"error,omitempty"`
 }
 
+// Describe explica la entrada a partir de la acción y del estado previo, que
+// son lo que se va a deshacer. El texto guardado junto a ellos podría decir
+// otra cosa.
+func (e *Entry) Describe() string {
+	rem, err := e.remediator()
+	if err != nil {
+		return err.Error()
+	}
+	return rem.Describe(probes.Params(e.Action.Params), e.Before)
+}
+
+// remediator devuelve quién deshace la entrada. Como se lee de disco, revalida
+// la acción (como si fuera una regla) y el estado previo que se va a escribir.
+func (e *Entry) remediator() (Remediator, error) {
+	rem, ok := Get(e.Action.Type)
+	if !ok {
+		return nil, fmt.Errorf("la acción %s no está disponible en esta plataforma", e.Action.Type)
+	}
+	if _, known := Specs[e.Action.Type]; known {
+		if err := ValidateAction(e.Action); err != nil {
+			return nil, fmt.Errorf("acción inválida en el manifiesto: %w", err)
+		}
+		if err := ValidateBefore(e.Action, e.Before); err != nil {
+			return nil, fmt.Errorf("estado previo inválido en el manifiesto: %w", err)
+		}
+	}
+	return rem, nil
+}
+
 // RuleOutcome es el resultado final de una regla dentro de un cambio.
 type RuleOutcome struct {
 	RuleID  string `json:"rule_id"`
@@ -56,21 +85,24 @@ type RuleOutcome struct {
 
 // Manifest describe un cambio completo y permite deshacerlo.
 type Manifest struct {
-	Schema          string        `json:"schema"`
-	ID              string        `json:"id"`
-	CreatedAt       time.Time     `json:"created_at"`
-	UpdatedAt       time.Time     `json:"updated_at"`
-	ToolVersion     string        `json:"tool_version"`
-	Host            string        `json:"host"`
-	Profile         string        `json:"profile"`
-	Wave            int           `json:"wave"`
-	Status          string        `json:"status"`
-	RebootRequired  bool          `json:"reboot_required,omitempty"`
-	Confirmed       bool          `json:"confirmed,omitempty"`
-	DeadmanDeadline *time.Time    `json:"deadman_deadline,omitempty"`
-	DeadmanFired    bool          `json:"deadman_fired,omitempty"`
-	Entries         []*Entry      `json:"entries"`
-	Rules           []RuleOutcome `json:"rules"`
+	Schema          string     `json:"schema"`
+	ID              string     `json:"id"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	ToolVersion     string     `json:"tool_version"`
+	Host            string     `json:"host"`
+	Profile         string     `json:"profile"`
+	Wave            int        `json:"wave"`
+	Status          string     `json:"status"`
+	RebootRequired  bool       `json:"reboot_required,omitempty"`
+	Confirmed       bool       `json:"confirmed,omitempty"`
+	DeadmanDeadline *time.Time `json:"deadman_deadline,omitempty"`
+	DeadmanFired    bool       `json:"deadman_fired,omitempty"`
+	// Source es "console" si el cambio se pidió desde la consola; vacío, desde
+	// la terminal.
+	Source  string        `json:"source,omitempty"`
+	Entries []*Entry      `json:"entries"`
+	Rules   []RuleOutcome `json:"rules"`
 
 	store *Store
 	mu    sync.Mutex
@@ -79,7 +111,26 @@ type Manifest struct {
 var reChangeID = regexp.MustCompile(`^chg-[0-9]{8}-[0-9]{6}(-[0-9]+)?$`)
 
 // Store guarda los manifiestos en <datos>/snapshots/<id>/manifest.json.
-type Store struct{ Dir string }
+type Store struct {
+	Dir string
+	// Trust comprueba que nadie sin privilegios haya podido cambiar una
+	// carpeta: rollback escribe lo que diga el manifiesto. Con nil no se
+	// comprueba (sin privilegios o con un ADARVE_HOME aceptado).
+	Trust func(dir string) error
+}
+
+func (s *Store) trusted(dir string) error {
+	if s.Trust == nil {
+		return nil
+	}
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		return nil // lo dirá quien vaya a leerla
+	}
+	if err := s.Trust(dir); err != nil {
+		return fmt.Errorf("no se usa %s porque un usuario sin privilegios podría haberlo modificado: %w. Revisa su contenido y ejecuta \"adarve init\" para restablecer los permisos", dir, err)
+	}
+	return nil
+}
 
 // NewManifest crea un manifiesto vacío con un ID basado en la fecha.
 func (s *Store) NewManifest(host, profile, version string, wave int) *Manifest {
@@ -169,7 +220,14 @@ func (s *Store) Load(id string) (*Manifest, error) {
 	if !reChangeID.MatchString(id) {
 		return nil, fmt.Errorf("ID de cambio inválido: %q (formato chg-AAAAMMDD-HHMMSS)", id)
 	}
-	b, err := os.ReadFile(filepath.Join(s.Dir, id, "manifest.json"))
+	if err := s.trusted(filepath.Join(s.Dir, id)); err != nil {
+		return nil, err
+	}
+	return s.read(id)
+}
+
+func (s *Store) read(id string) (*Manifest, error) {
+	b, err := readShared(filepath.Join(s.Dir, id, "manifest.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w %s", ErrNoChange, id)
 	}
@@ -187,6 +245,20 @@ func (s *Store) Load(id string) (*Manifest, error) {
 	return &m, nil
 }
 
+// readShared lee un fichero que otro proceso puede estar sustituyendo (ver
+// writeFileAtomic): en Windows, abrirlo en ese instante falla. Sin
+// reintentarlo, el dead-man switch terminaría sin vigilar el cambio.
+func readShared(path string) ([]byte, error) {
+	const sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+	for i := 0; ; i++ {
+		b, err := os.ReadFile(path)
+		if i >= 20 || !errors.Is(err, sharingViolation) {
+			return b, err
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 // List devuelve los manifiestos, del más reciente al más antiguo.
 func (s *Store) List() ([]*Manifest, error) {
 	entries, err := os.ReadDir(s.Dir)
@@ -196,12 +268,15 @@ func (s *Store) List() ([]*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.trusted(s.Dir); err != nil {
+		return nil, err
+	}
 	var out []*Manifest
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "chg-") {
+		if !e.IsDir() || !ValidChangeID(e.Name()) {
 			continue
 		}
-		if m, err := s.Load(e.Name()); err == nil {
+		if m, err := s.read(e.Name()); err == nil {
 			out = append(out, m)
 		}
 	}
@@ -222,6 +297,9 @@ func (s *Store) Latest() (*Manifest, error) {
 	}
 	return nil, errors.New("no hay cambios que deshacer")
 }
+
+// Pending es cuántos valores siguen cambiados y se pueden deshacer.
+func (m *Manifest) Pending() int { return m.pending(nil) }
 
 func (m *Manifest) pending(filter func(*Entry) bool) int {
 	n := 0
@@ -276,59 +354,44 @@ func (m *Manifest) mergeFromDisk() {
 // los tests.
 var LockWait = 15 * time.Minute
 
-// staleLockAge es la antigüedad a partir de la cual un bloqueo sin PID
-// legible se considera abandonado. Si el bloqueo tiene PID, se considera
-// abandonado solo cuando ese proceso ya no existe (sin límite de tiempo:
-// una confirmación remota o un rollback largo no lo invalidan). La
-// reutilización de PID tras un reinicio puede retener un bloqueo huérfano;
-// en ese caso el mensaje de error indica qué fichero borrar.
-const staleLockAge = 30 * time.Minute
-
-// lockStale indica si el fichero de bloqueo está abandonado.
-func lockStale(path string) bool {
-	b, err := os.ReadFile(path) // #nosec G703 -- el bloqueo, dentro de la carpeta de datos de root
-	if err != nil {
-		return false // desapareció o no se puede leer: se reintenta
-	}
-	if f := strings.Fields(string(b)); len(f) > 0 {
-		if pid, err := strconv.Atoi(f[0]); err == nil && pid > 0 {
-			return !processAlive(pid)
-		}
-	}
-	st, err := os.Stat(path) // #nosec G703 -- el bloqueo, dentro de la carpeta de datos de root
-	return err == nil && time.Since(st.ModTime()) > staleLockAge
-}
-
-// acquireLock crea path en exclusiva (con el PID dentro) y espera hasta wait
-// si lo tiene otro proceso vivo.
+// acquireLock toma el bloqueo del sistema sobre path (flock / LockFileEx) y
+// espera hasta wait si lo tiene otro proceso. El fichero no se borra nunca:
+// borrarlo dejaría a otro proceso con un bloqueo sobre un fichero huérfano.
+// Dentro va el PID del dueño, solo para diagnosticar.
 func acquireLock(path string, wait time.Duration) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o640)
+	if err != nil {
+		return nil, err
+	}
 	deadline := time.Now().Add(wait)
 	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-		if err == nil {
-			fmt.Fprintf(f, "%d %s\n", os.Getpid(), time.Now().Format(time.RFC3339))
-			f.Sync()
+		ok, err := tryLockFile(f)
+		if err != nil {
 			f.Close()
-			return func() { os.Remove(path) }, nil
-		}
-		if !errors.Is(err, fs.ErrExist) {
 			return nil, err
 		}
-		if lockStale(path) {
-			os.Remove(path)
-			continue
+		if ok {
+			break
 		}
 		if !time.Now().Before(deadline) {
+			f.Close()
 			return nil, errBusy
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if err := f.Truncate(0); err == nil {
+		fmt.Fprintf(f, "%d %s\n", os.Getpid(), time.Now().Format(time.RFC3339))
+	}
+	return func() {
+		unlockFile(f)
+		f.Close()
+	}, nil
 }
 
 var errBusy = errors.New("bloqueo ocupado")
 
-// Lock evita dos operaciones de hardening simultáneas. Un bloqueo cuyo
-// proceso ya no existe se considera abandonado.
+// Lock evita dos operaciones de hardening simultáneas. El sistema libera el
+// bloqueo si el proceso muere.
 func (s *Store) Lock() (func(), error) {
 	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
 		return nil, err
@@ -336,7 +399,7 @@ func (s *Store) Lock() (func(), error) {
 	path := filepath.Join(s.Dir, ".lock")
 	unlock, err := acquireLock(path, 0)
 	if errors.Is(err, errBusy) {
-		return nil, fmt.Errorf("hay otra operación de hardening en curso (si no es así, borra %s)", path)
+		return nil, fmt.Errorf("hay otra operación de hardening en curso (bloqueo %s)", path)
 	}
 	return unlock, err
 }
@@ -349,7 +412,7 @@ func (m *Manifest) withLock(fn func() error) error {
 	path := filepath.Join(m.dir(), ".lock")
 	unlock, err := acquireLock(path, LockWait)
 	if errors.Is(err, errBusy) {
-		return fmt.Errorf("el cambio %s está bloqueado por otro proceso (si no es así, borra %s)", m.ID, path)
+		return fmt.Errorf("el cambio %s está bloqueado por otro proceso (bloqueo %s)", m.ID, path)
 	}
 	if err != nil {
 		return err

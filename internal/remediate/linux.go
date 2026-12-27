@@ -3,17 +3,18 @@
 package remediate
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,26 +35,24 @@ func init() {
 }
 
 // Rutas de los ficheros drop-in que gestiona Adarve. Son variables para
-// poder redirigirlas en los tests.
+// poder redirigirlas en los tests. Un equipo que ya tenga los de Bastion (el
+// nombre anterior de Adarve) los sigue usando: ver inUse.
 //
-// Conservan el nombre de Bastion (el anterior de Adarve): las instantáneas
-// de los equipos ya endurecidos apuntan a ellos, y con otro nombre "rollback"
-// restauraría el fichero equivocado y quedarían dos drop-ins con los mismos
-// ajustes.
-//
-// El drop-in de sysctl se llama 99-zz-bastion.conf para cargarse el ÚLTIMO
+// El drop-in de sysctl se llama 99-zz-adarve.conf para cargarse el ÚLTIMO
 // (systemd-sysctl y "sysctl --system" ordenan por nombre todos los
 // directorios; /etc/sysctl.conf llega como 99-sysctl.conf): así un valor
-// contrario en otro fichero no deshace el ajuste al reiniciar. Las versiones
-// anteriores usaban 60-bastion.conf; sus instantáneas guardan esa ruta.
+// contrario en otro fichero no deshace el ajuste al reiniciar. Las primeras
+// versiones usaban 60-bastion.conf y sus instantáneas no guardan la ruta.
 var (
-	sysctlDropIn       = "/etc/sysctl.d/99-zz-bastion.conf"
+	sysctlDropIn       = "/etc/sysctl.d/99-zz-adarve.conf"
 	sysctlLegacyDropIn = "/etc/sysctl.d/60-bastion.conf"
 	procSys            = "/proc/sys"
 	sshdConfig         = "/etc/ssh/sshd_config"
-	sshdDropIn         = "/etc/ssh/sshd_config.d/00-bastion.conf"
+	sshdDropIn         = "/etc/ssh/sshd_config.d/00-adarve.conf"
 	modprobeDir        = "/etc/modprobe.d"
-	sudoersDropIn      = "/etc/sudoers.d/00-bastion"
+	sudoersDropIn      = "/etc/sudoers.d/00-adarve"
+	ufwSysctl          = "/etc/ufw/sysctl.conf"
+	systemdRunning     = "/run/systemd/system" // solo existe con systemd en marcha
 )
 
 const dropInHeader = "# Gestionado por Adarve (adarve harden). Para deshacer: adarve rollback\n"
@@ -62,6 +61,7 @@ func run(ctx context.Context, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	probes.Isolate(cmd)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -70,7 +70,82 @@ func run(ctx context.Context, name string, args ...string) (string, error) {
 	return string(out), nil
 }
 
+// ---- nombre de los drop-ins ---------------------------------------------
+
+// bastionPath es el nombre que tenía un drop-in con Bastion.
+func bastionPath(path string) string {
+	return filepath.Join(filepath.Dir(path), strings.Replace(filepath.Base(path), "adarve", "bastion", 1))
+}
+
+// inUse es el drop-in en el que hay que escribir: el de Bastion si el equipo
+// lo tiene. Con los dos a la vez, sus ajustes competirían.
+func inUse(path string) string {
+	if old := firstExisting([]string{bastionPath(path)}); old != "" {
+		return old
+	}
+	return path
+}
+
+// captureDropIn captura el drop-in en uso y guarda cuál es.
+func captureDropIn(path string) (State, error) {
+	path = inUse(path)
+	s, err := captureFile(path)
+	if err != nil {
+		return nil, err
+	}
+	s["path"] = path
+	return s, nil
+}
+
+// capturedPath es el drop-in que se capturó en before. Sin ruta, es una
+// instantánea anterior al cambio de nombre. Solo admite esos dos: before se
+// lee de disco y rollback escribe como root.
+func capturedPath(before State, path string) (string, error) {
+	p, _ := before["path"].(string)
+	switch p {
+	case "":
+		return bastionPath(path), nil
+	case path, bastionPath(path):
+		return p, nil
+	}
+	return "", fmt.Errorf("fichero desconocido en la instantánea: %q", p)
+}
+
+// pathText es ese fichero, o por qué no vale, para describir el cambio.
+func pathText(path string, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return path
+}
+
 // ---- estado de ficheros -------------------------------------------------
+
+// Go guarda setuid, setgid y sticky en bits distintos de los de chmod, y
+// os.Chmod no hace caso de los de chmod.
+var specialBits = map[uint32]fs.FileMode{0o4000: fs.ModeSetuid, 0o2000: fs.ModeSetgid, 0o1000: fs.ModeSticky}
+
+// chmodBits son los permisos de m como los escribe chmod (4755, 1777…).
+func chmodBits(m fs.FileMode) float64 {
+	bits := uint32(m.Perm())
+	for b, f := range specialBits {
+		if m&f != 0 {
+			bits |= b
+		}
+	}
+	return float64(bits)
+}
+
+// goMode son esos permisos como los espera os.Chmod.
+func goMode(chmod float64) fs.FileMode {
+	m := fs.FileMode(chmod).Perm()
+	for b, f := range specialBits {
+		if uint32(chmod)&b != 0 {
+			m |= f
+		}
+	}
+	return m
+}
 
 func captureFile(path string) (State, error) {
 	st, err := os.Stat(path)
@@ -84,7 +159,7 @@ func captureFile(path string) (State, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := State{"exists": true, "content": base64.StdEncoding.EncodeToString(b), "mode": float64(st.Mode().Perm())}
+	s := State{"exists": true, "content": base64.StdEncoding.EncodeToString(b), "mode": chmodBits(st.Mode())}
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		s["uid"], s["gid"] = float64(sys.Uid), float64(sys.Gid)
 	}
@@ -106,7 +181,7 @@ func restoreFile(path string, s State) error {
 	if err != nil {
 		return err
 	}
-	mode := fs.FileMode(num(s["mode"]))
+	mode := goMode(num(s["mode"]))
 	uid, gid := -1, -1
 	if _, ok := s["uid"]; ok {
 		uid, gid = int(num(s["uid"])), int(num(s["gid"]))
@@ -138,15 +213,15 @@ func writeAtomic(path string, content []byte, mode fs.FileMode, uid, gid int) er
 		os.Remove(tmp)
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		os.Remove(tmp)
-		return err
-	}
 	if uid >= 0 && os.Geteuid() == 0 {
 		if err := os.Chown(tmp, uid, gid); err != nil {
 			os.Remove(tmp)
 			return err
 		}
+	}
+	if err := os.Chmod(tmp, mode); err != nil { // después de chown, que quita setuid y setgid
+		os.Remove(tmp)
+		return err
 	}
 	return os.Rename(tmp, path)
 }
@@ -157,44 +232,106 @@ func existingModeOwner(path string, def fs.FileMode) (fs.FileMode, int, int) {
 	if err != nil {
 		return def, 0, 0
 	}
+	mode := goMode(chmodBits(st.Mode()))
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
-		return st.Mode().Perm(), int(sys.Uid), int(sys.Gid)
+		return mode, int(sys.Uid), int(sys.Gid)
 	}
-	return st.Mode().Perm(), -1, -1
+	return mode, -1, -1
 }
 
-// upsertLine sustituye las líneas activas cuya clave coincide (match) por
-// line, o la añade al final. Devuelve el contenido nuevo.
-func upsertLine(content, line string, match func(string) bool) string {
+// setting es un ajuste de una línea en un fichero que comparten varios
+// controles: la línea que escribe Adarve y cómo reconocer las de esa clave.
+type setting struct {
+	line  string
+	match func(line string) bool
+}
+
+// activeLines son las líneas de content (sin contar comentarios) que cumplen
+// match.
+func activeLines(content string, match func(string) bool) []string {
 	var out []string
-	replaced := false
-	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
-	if content == "" {
-		lines = nil
-	}
-	for _, l := range lines {
-		t := strings.TrimSpace(l)
-		if t != "" && !strings.HasPrefix(t, "#") && match(t) {
-			if !replaced {
-				out = append(out, line)
-				replaced = true
-			}
-			continue // duplicados activos: se eliminan
+	for _, l := range strings.Split(content, "\n") {
+		if t := strings.TrimSpace(l); t != "" && !strings.HasPrefix(t, "#") && match(t) {
+			out = append(out, l)
 		}
-		out = append(out, l)
+	}
+	return out
+}
+
+// setLines sustituye las líneas activas que cumplen match (también las
+// repetidas) por lines, o las añade al final si no había ninguna.
+func setLines(content string, lines []string, match func(string) bool) string {
+	var in, out []string
+	if content = strings.TrimRight(content, "\n"); content != "" {
+		in = strings.Split(content, "\n")
+	}
+	replaced := false
+	for _, l := range in {
+		if len(activeLines(l, match)) == 0 {
+			out = append(out, l)
+			continue
+		}
+		if !replaced {
+			out = append(out, lines...)
+			replaced = true
+		}
 	}
 	if !replaced {
-		out = append(out, line)
+		out = append(out, lines...)
+	}
+	if len(out) == 0 {
+		return ""
 	}
 	return strings.Join(out, "\n") + "\n"
 }
 
-func readOrHeader(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return dropInHeader
+// withSettings es content con los ajustes puestos.
+func withSettings(content string, settings []setting) string {
+	for _, s := range settings {
+		content = setLines(content, []string{s.line}, s.match)
 	}
-	return string(b)
+	return content
+}
+
+// restoreSettings deshace unos ajustes en path. Si el fichero sigue como lo
+// dejó el cambio, vuelve a quedar exactamente como estaba. Si después ha
+// escrito alguien más, solo se devuelven las líneas de esas claves: con el
+// fichero entero se perdería ese otro cambio y, al deshacer luego el otro,
+// volvería este. newFile es lo que se escribe al crear el fichero.
+func restoreSettings(path string, before State, newFile string, settings []setting) error {
+	old := newFile
+	if exists, _ := before["exists"].(bool); exists {
+		b, err := base64.StdEncoding.DecodeString(fmt.Sprint(before["content"]))
+		if err != nil {
+			return err
+		}
+		old = string(b)
+	}
+	content, err := readOr(path, newFile)
+	if err != nil {
+		return err
+	}
+	if content == withSettings(old, settings) {
+		return restoreFile(path, before)
+	}
+	for _, s := range settings {
+		content = setLines(content, activeLines(old, s.match), s.match)
+	}
+	everything := func(string) bool { return true }
+	if len(activeLines(content, everything)) == 0 && (content == "" || strings.HasPrefix(content, "# Gestionado por ")) {
+		return restoreFile(path, State{"exists": false}) // solo queda la cabecera
+	}
+	mode, uid, gid := existingModeOwner(path, goMode(num(before["mode"])))
+	return writeAtomic(path, []byte(content), mode, uid, gid)
+}
+
+// readOr lee path, o devuelve def si no existe.
+func readOr(path, def string) (string, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return def, nil
+	}
+	return string(b), err
 }
 
 func num(v any) float64 {
@@ -220,9 +357,73 @@ func (sysctlSet) Type() string { return "sysctl.set" }
 
 func sysctlPath(key string) string { return filepath.Join(procSys, strings.ReplaceAll(key, ".", "/")) }
 
+func readSysctl(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	return strings.Join(strings.Fields(string(b)), " "), err
+}
+
+// Una clave con «*» (net.ipv4.conf.*.rp_filter) es ese parámetro en todas las
+// interfaces. Se lee y se escribe una a una: cambiar conf/default no llega a
+// las que ya están configuradas.
+func allInterfaces(key string) bool { return strings.Contains(key, ".conf.*.") }
+
+func interfacePath(key, iface string) string {
+	pattern := sysctlPath(key)
+	return filepath.Join(filepath.Dir(filepath.Dir(pattern)), iface, filepath.Base(pattern))
+}
+
+// readInterfaces lee el valor de cada interfaz, incluidas all y default.
+func readInterfaces(key string) (map[string]any, error) {
+	if _, err := os.Stat(interfacePath(key, "all")); err != nil {
+		return nil, err
+	}
+	dirs, err := os.ReadDir(filepath.Dir(filepath.Dir(sysctlPath(key))))
+	if err != nil {
+		return nil, err
+	}
+	values := map[string]any{}
+	for _, d := range dirs {
+		v, err := readSysctl(interfacePath(key, d.Name()))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // la interfaz acaba de desaparecer
+		}
+		if err != nil {
+			return nil, err
+		}
+		values[d.Name()] = v
+	}
+	return values, nil
+}
+
+// writeInterfaces escribe el valor de cada interfaz. all y default van
+// primero: escribir en default cambia también las que no están configuradas.
+func writeInterfaces(key string, values map[string]any) error {
+	names := []string{"all", "default"}
+	for _, n := range slices.Sorted(maps.Keys(values)) {
+		if n != "all" && n != "default" {
+			names = append(names, n)
+		}
+	}
+	for _, n := range names {
+		v, ok := values[n].(string)
+		if !ok {
+			continue
+		}
+		if err := os.WriteFile(interfacePath(key, n), []byte(v+"\n"), 0o644); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (sysctlSet) Capture(_ context.Context, p probes.Params) (State, error) {
-	key := p.String("key")
-	b, err := os.ReadFile(sysctlPath(key))
+	key, s := p.String("key"), State{}
+	var err error
+	if allInterfaces(key) {
+		s["interfaces"], err = readInterfaces(key)
+	} else {
+		s["runtime"], err = readSysctl(sysctlPath(key))
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		if p.Bool("optional", false) {
 			return skipState("el parámetro " + key + " no existe en este kernel"), nil
@@ -232,46 +433,146 @@ func (sysctlSet) Capture(_ context.Context, p probes.Params) (State, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, err := captureFile(sysctlDropIn)
+	file, err := captureDropIn(sysctlDropIn)
 	if err != nil {
 		return nil, err
 	}
-	return State{"runtime": strings.Join(strings.Fields(string(b)), " "), "file": map[string]any(file), "path": sysctlDropIn}, nil
+	s["file"], s["path"] = map[string]any(file), file["path"]
+	ufw, err := readOr(ufwSysctl, "")
+	if err != nil {
+		return nil, err
+	}
+	if len(ufwSettings(ufw, p)) > 0 {
+		before, err := captureFile(ufwSysctl)
+		if err != nil {
+			return nil, err
+		}
+		s["ufw"] = map[string]any(before)
+	}
+	return s, nil
 }
 
 // sysctlFileOf devuelve el drop-in que se capturó en before (las instantáneas
-// antiguas no lo guardan: era 60-bastion.conf). Solo admite esos dos.
+// más antiguas no lo guardan: era 60-bastion.conf).
 func sysctlFileOf(before State) (string, error) {
-	p, _ := before["path"].(string)
-	switch p {
-	case "":
+	if p, _ := before["path"].(string); p == "" || p == sysctlLegacyDropIn {
 		return sysctlLegacyDropIn, nil
-	case sysctlDropIn, sysctlLegacyDropIn:
-		return p, nil
 	}
-	return "", fmt.Errorf("drop-in de sysctl desconocido en la instantánea: %q", p)
+	return capturedPath(before, sysctlDropIn)
 }
+
+// oneWaySysctls son los parámetros que el kernel no deja volver atrás hasta
+// reiniciar.
+var oneWaySysctls = map[string]bool{"kernel.kexec_load_disabled": true}
 
 func (sysctlSet) Describe(p probes.Params, before State) string {
 	if Skipped(before) {
 		return fmt.Sprintf("sysctl %s: %s (se omite)", p.String("key"), before["reason"])
 	}
-	return fmt.Sprintf("sysctl %s: %s → %s  (%s)", p.String("key"), textOf(before["runtime"]), p.String("value"), sysctlDropIn)
+	old, files := textOf(before["runtime"]), pathText(sysctlFileOf(before))
+	if values, ok := before["interfaces"].(map[string]any); ok {
+		old = interfacesText(values, p.String("value"))
+	}
+	if before["ufw"] != nil {
+		files += " y " + ufwSysctl
+	}
+	text := fmt.Sprintf("sysctl %s: %s → %s  (%s)", p.String("key"), old, p.String("value"), files)
+	if oneWaySysctls[p.String("key")] {
+		text += " · al deshacerlo, el valor anterior vuelve al reiniciar"
+	}
+	return text
+}
+
+// interfacesText nombra las interfaces que van a cambiar, con su valor.
+func interfacesText(values map[string]any, target string) string {
+	var out []string
+	for _, n := range slices.Sorted(maps.Keys(values)) {
+		if v := fmt.Sprint(values[n]); v != target {
+			out = append(out, n+"="+v)
+		}
+	}
+	if len(out) == 0 {
+		return target
+	}
+	if len(out) > 5 {
+		return fmt.Sprintf("%s y %d más", strings.Join(out[:4], ", "), len(out)-4)
+	}
+	return strings.Join(out, ", ")
+}
+
+// sysctlSettings son las líneas del drop-in. Con «*» van también all y
+// default: solo systemd-sysctl entiende el asterisco, que aplica a cada
+// interfaz al crearse (y así manda sobre el de otros ficheros, como el
+// net.ipv4.conf.*.rp_filter = 2 de systemd).
+func sysctlSettings(p probes.Params) []setting {
+	keys := []string{p.String("key")}
+	if allInterfaces(keys[0]) {
+		keys = []string{strings.Replace(keys[0], "*", "all", 1), strings.Replace(keys[0], "*", "default", 1), keys[0]}
+	}
+	var out []setting
+	for _, k := range keys {
+		out = append(out, keySetting(k, " = ", p.String("value")))
+	}
+	return out
+}
+
+func keySetting(key, sep, value string) setting {
+	return setting{key + sep + value, func(l string) bool {
+		k, _, ok := strings.Cut(l, "=")
+		return ok && strings.TrimSpace(k) == key
+	}}
+}
+
+// ufwSettings son las líneas de /etc/ufw/sysctl.conf que contradicen un
+// cambio. ufw las aplica al arrancar, después de sysctl.d: sin cambiarlas
+// también, lo desharía en el siguiente reinicio.
+func ufwSettings(content string, p probes.Params) []setting {
+	pattern, value := strings.ReplaceAll(p.String("key"), ".", "/"), p.String("value")
+	var out []setting
+	for _, l := range activeLines(content, func(string) bool { return true }) {
+		k, v, _ := strings.Cut(l, "=")
+		k = strings.TrimSpace(k)
+		if ok, _ := filepath.Match(pattern, strings.ReplaceAll(k, ".", "/")); ok && strings.TrimSpace(v) != value {
+			out = append(out, keySetting(k, "=", value))
+		}
+	}
+	return out
 }
 
 func (sysctlSet) Apply(_ context.Context, p probes.Params) error {
-	key, val := p.String("key"), p.String("value")
-	if _, err := os.Stat(sysctlPath(key)); errors.Is(err, fs.ErrNotExist) && p.Bool("optional", false) {
+	key, value := p.String("key"), p.String("value")
+	if _, err := os.Stat(sysctlPath(strings.Replace(key, "*", "all", 1))); errors.Is(err, fs.ErrNotExist) && p.Bool("optional", false) {
 		return nil
 	}
-	content := upsertLine(readOrHeader(sysctlDropIn), key+" = "+val, func(l string) bool {
-		k, _, ok := strings.Cut(l, "=")
-		return ok && strings.TrimSpace(k) == key
-	})
-	if err := writeAtomic(sysctlDropIn, []byte(content), 0o644, 0, 0); err != nil {
+	file := inUse(sysctlDropIn)
+	content, err := readOr(file, dropInHeader)
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(sysctlPath(key), []byte(val+"\n"), 0o644)
+	if err := writeAtomic(file, []byte(withSettings(content, sysctlSettings(p))), 0o644, 0, 0); err != nil {
+		return err
+	}
+	ufw, err := readOr(ufwSysctl, "")
+	if err != nil {
+		return err
+	}
+	if s := ufwSettings(ufw, p); len(s) > 0 {
+		mode, uid, gid := existingModeOwner(ufwSysctl, 0o644)
+		if err := writeAtomic(ufwSysctl, []byte(withSettings(ufw, s)), mode, uid, gid); err != nil {
+			return err
+		}
+	}
+	if !allInterfaces(key) {
+		return os.WriteFile(sysctlPath(key), []byte(value+"\n"), 0o644)
+	}
+	values, err := readInterfaces(key)
+	if err != nil {
+		return err
+	}
+	for n := range values {
+		values[n] = value
+	}
+	return writeInterfaces(key, values)
 }
 
 func (sysctlSet) Restore(_ context.Context, p probes.Params, before State) error {
@@ -283,14 +584,31 @@ func (sysctlSet) Restore(_ context.Context, p probes.Params, before State) error
 		if err != nil {
 			return err
 		}
-		if err := restoreFile(path, State(f)); err != nil {
+		if err := restoreSettings(path, State(f), dropInHeader, sysctlSettings(p)); err != nil {
 			return err
 		}
 	}
-	if rt, ok := before["runtime"].(string); ok {
-		return os.WriteFile(sysctlPath(p.String("key")), []byte(rt+"\n"), 0o644)
+	if f, ok := before["ufw"].(map[string]any); ok {
+		old, err := base64.StdEncoding.DecodeString(fmt.Sprint(f["content"]))
+		if err != nil {
+			return err
+		}
+		if err := restoreSettings(ufwSysctl, State(f), "", ufwSettings(string(old), p)); err != nil {
+			return err
+		}
 	}
-	return nil
+	if values, ok := before["interfaces"].(map[string]any); ok {
+		return writeInterfaces(p.String("key"), values)
+	}
+	rt, ok := before["runtime"].(string)
+	if !ok {
+		return nil
+	}
+	err := os.WriteFile(sysctlPath(p.String("key")), []byte(rt+"\n"), 0o644)
+	if oneWaySysctls[p.String("key")] {
+		return nil // el fichero ya está como antes: el valor volverá al reiniciar
+	}
+	return err
 }
 
 // ---- sshd.set ------------------------------------------------------------------
@@ -301,24 +619,36 @@ func (sshdSet) Type() string { return "sshd.set" }
 
 var reSSHDInclude = regexp.MustCompile(`(?mi)^\s*Include\s+.*sshd_config\.d`)
 
-func sshdBinary() string {
-	for _, c := range []string{"/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"} {
-		if _, err := os.Stat(c); err == nil {
-			return c
-		}
-	}
-	return ""
-}
+// sshdBinaries son las rutas de sshd (nunca el PATH). Variable para los tests.
+var sshdBinaries = []string{"/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"}
 
-func (sshdSet) Capture(_ context.Context, p probes.Params) (State, error) {
+func sshdBinary() string { return firstExisting(sshdBinaries) }
+
+func (sshdSet) Capture(ctx context.Context, p probes.Params) (State, error) {
 	if sshdBinary() == "" {
 		return nil, errors.New("el servidor OpenSSH no está instalado")
 	}
-	return captureFile(sshdDropIn)
+	// Si sshd ya rechaza la configuración que tiene, no se podría recargar ni
+	// con el cambio ni al deshacerlo: mejor no tocar nada. Solo root puede
+	// comprobarlo (sshd -t lee las claves del equipo).
+	if probes.Privileged() {
+		if err := validateSSHD(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return captureDropIn(sshdDropIn)
 }
 
-func (sshdSet) Describe(p probes.Params, _ State) string {
-	return fmt.Sprintf("sshd %s → %s  (%s)", p.String("key"), p.String("value"), sshdDropIn)
+func (sshdSet) Describe(p probes.Params, before State) string {
+	return fmt.Sprintf("sshd %s → %s  (%s)", p.String("key"), p.String("value"), pathText(capturedPath(before, sshdDropIn)))
+}
+
+func sshdSettings(p probes.Params) []setting {
+	key := p.String("key")
+	return []setting{{key + " " + p.String("value"), func(l string) bool {
+		f := strings.Fields(l)
+		return len(f) > 0 && strings.EqualFold(f[0], key)
+	}}}
 }
 
 func (s sshdSet) Apply(ctx context.Context, p probes.Params) error {
@@ -329,36 +659,44 @@ func (s sshdSet) Apply(ctx context.Context, p probes.Params) error {
 	if !reSSHDInclude.Match(main) {
 		return fmt.Errorf("%s no incluye sshd_config.d/*.conf: añade la directiva Include o aplica el cambio a mano", sshdConfig)
 	}
-	before, err := captureFile(sshdDropIn)
+	file := inUse(sshdDropIn)
+	before, err := captureFile(file)
 	if err != nil {
 		return err
 	}
-	key := p.String("key")
-	content := upsertLine(readOrHeader(sshdDropIn), key+" "+p.String("value"), func(l string) bool {
-		f := strings.Fields(l)
-		return len(f) > 0 && strings.EqualFold(f[0], key)
-	})
-	if err := writeAtomic(sshdDropIn, []byte(content), 0o600, 0, 0); err != nil {
+	content, err := readOr(file, dropInHeader)
+	if err != nil {
 		return err
 	}
-	if err := reloadSSHD(ctx); err != nil {
-		_ = restoreFile(sshdDropIn, before)
+	if err := writeAtomic(file, []byte(withSettings(content, sshdSettings(p))), 0o600, 0, 0); err != nil {
+		return err
+	}
+	if err := sshdReload(ctx); err != nil {
+		_ = restoreFile(file, before)
 		return err
 	}
 	return nil
 }
 
-// Restore vuelve a dejar el drop-in como estaba. Lo que cuenta es el
-// fichero: si después no se puede recargar sshd, el rollback no queda a
-// medias (esa configuración ya era la del sistema antes del cambio, y sshd
-// la leerá al arrancar).
-func (sshdSet) Restore(ctx context.Context, _ probes.Params, before State) error {
-	if err := restoreFile(sshdDropIn, before); err != nil {
+// Restore vuelve a dejar el drop-in como estaba y recarga sshd. Si no se
+// puede recargar, el sshd en marcha sigue con el cambio puesto: es un error,
+// para que el cambio quede pendiente de deshacer y el dead-man switch, armado.
+func (sshdSet) Restore(ctx context.Context, p probes.Params, before State) error {
+	file, err := capturedPath(before, sshdDropIn)
+	if err != nil {
 		return err
 	}
-	_ = reloadSSHD(ctx)
-	return nil
+	if err := restoreSettings(file, before, dropInHeader, sshdSettings(p)); err != nil {
+		return err
+	}
+	if sshdBinary() == "" {
+		return nil // lo han desinstalado: no hay nada que recargar
+	}
+	return sshdReload(ctx)
 }
+
+// sshdReload es reloadSSHD. Variable para los tests.
+var sshdReload = reloadSSHD
 
 // privSepDir es el directorio de separación de privilegios de sshd. Lo crea
 // la unidad de systemd al arrancar (RuntimeDirectory=sshd): con el servicio
@@ -409,7 +747,7 @@ func reloadSSHD(ctx context.Context) error {
 	if err := validateSSHD(ctx); err != nil {
 		return err
 	}
-	if _, err := os.Stat("/run/systemd/system"); err != nil {
+	if _, err := os.Stat(systemdRunning); err != nil {
 		return nil // sin systemd: el cambio se aplicará al reiniciar sshd
 	}
 	var last error
@@ -429,7 +767,7 @@ type kmodBlock struct{}
 
 func (kmodBlock) Type() string { return "kmod.block" }
 
-func kmodFile(name string) string { return filepath.Join(modprobeDir, "bastion-"+name+".conf") }
+func kmodFile(name string) string { return filepath.Join(modprobeDir, "adarve-"+name+".conf") }
 
 func moduleLoaded(name string) bool {
 	b, err := os.ReadFile("/proc/modules")
@@ -446,21 +784,25 @@ func moduleLoaded(name string) bool {
 }
 
 func (kmodBlock) Capture(_ context.Context, p probes.Params) (State, error) {
-	f, err := captureFile(kmodFile(p.String("name")))
+	if probes.BuiltinModule(p.String("name")) {
+		return nil, fmt.Errorf("el módulo %s va compilado dentro del kernel y modprobe no lo puede bloquear", p.String("name"))
+	}
+	f, err := captureDropIn(kmodFile(p.String("name")))
 	if err != nil {
 		return nil, err
 	}
-	return State{"file": map[string]any(f), "loaded": moduleLoaded(p.String("name"))}, nil
+	return State{"file": map[string]any(f), "path": f["path"], "loaded": moduleLoaded(p.String("name"))}, nil
 }
 
-func (kmodBlock) Describe(p probes.Params, _ State) string {
-	return fmt.Sprintf("módulo %s: bloquear carga  (%s)", p.String("name"), kmodFile(p.String("name")))
+func (kmodBlock) Describe(p probes.Params, before State) string {
+	name := p.String("name")
+	return fmt.Sprintf("módulo %s: bloquear carga  (%s)", name, pathText(capturedPath(before, kmodFile(name))))
 }
 
 func (kmodBlock) Apply(ctx context.Context, p probes.Params) error {
 	name := p.String("name")
 	content := fmt.Sprintf("%sinstall %s /bin/false\nblacklist %s\n", dropInHeader, name, name)
-	if err := writeAtomic(kmodFile(name), []byte(content), 0o644, 0, 0); err != nil {
+	if err := writeAtomic(inUse(kmodFile(name)), []byte(content), 0o644, 0, 0); err != nil {
 		return err
 	}
 	if moduleLoaded(name) {
@@ -471,7 +813,11 @@ func (kmodBlock) Apply(ctx context.Context, p probes.Params) error {
 
 func (kmodBlock) Restore(ctx context.Context, p probes.Params, before State) error {
 	if f, ok := before["file"].(map[string]any); ok {
-		if err := restoreFile(kmodFile(p.String("name")), State(f)); err != nil {
+		file, err := capturedPath(before, kmodFile(p.String("name")))
+		if err != nil {
+			return err
+		}
+		if err := restoreFile(file, State(f)); err != nil {
 			return err
 		}
 	}
@@ -488,9 +834,6 @@ type systemdDisable struct{}
 func (systemdDisable) Type() string { return "systemd.disable" }
 
 func unitState(ctx context.Context, unit string) (map[string]string, error) {
-	if _, err := os.Stat("/run/systemd/system"); err != nil {
-		return nil, errors.New("systemd no está en ejecución")
-	}
 	out, err := run(ctx, "systemctl", "show", "--property=LoadState,ActiveState,UnitFileState", "--", unit)
 	if err != nil {
 		return nil, err
@@ -505,6 +848,9 @@ func unitState(ctx context.Context, unit string) (map[string]string, error) {
 }
 
 func (systemdDisable) Capture(ctx context.Context, p probes.Params) (State, error) {
+	if _, err := os.Stat(systemdRunning); err != nil {
+		return skipState("systemd no está en ejecución: " + p.String("unit") + " no puede arrancar"), nil
+	}
 	m, err := unitState(ctx, p.String("unit"))
 	if err != nil {
 		return nil, err
@@ -547,7 +893,7 @@ func (systemdDisable) Restore(ctx context.Context, p probes.Params, before State
 		return nil
 	}
 	unit := p.String("unit")
-	if p.Bool("mask", false) {
+	if p.Bool("mask", false) && !strings.HasPrefix(fmt.Sprint(before["enabled"]), "masked") {
 		if _, err := run(ctx, "systemctl", "unmask", "--", unit); err != nil {
 			return err
 		}
@@ -588,7 +934,7 @@ func (fileMode) Capture(_ context.Context, p probes.Params) (State, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := State{"path": path, "mode": float64(st.Mode().Perm())}
+	s := State{"path": path, "mode": chmodBits(st.Mode())}
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		s["uid"], s["gid"] = float64(sys.Uid), float64(sys.Gid)
 	}
@@ -648,7 +994,7 @@ func (fileMode) Apply(_ context.Context, p probes.Params) error {
 			return err
 		}
 	}
-	return os.Chmod(path, fs.FileMode(mode))
+	return os.Chmod(path, goMode(float64(mode)))
 }
 
 func (fileMode) Restore(_ context.Context, _ probes.Params, before State) error {
@@ -661,7 +1007,7 @@ func (fileMode) Restore(_ context.Context, _ probes.Params, before State) error 
 			return err
 		}
 	}
-	return os.Chmod(path, fs.FileMode(num(before["mode"])))
+	return os.Chmod(path, goMode(num(before["mode"])))
 }
 
 // ---- file.kv_set ---------------------------------------------------------------------
@@ -686,29 +1032,33 @@ func (fileKVSet) Describe(p probes.Params, before State) string {
 	return fmt.Sprintf("%s: %s %s → %s", p.String("path"), p.String("key"), old, p.String("value"))
 }
 
-func (fileKVSet) Apply(_ context.Context, p probes.Params) error {
-	path, key, sep := p.String("path"), p.String("key"), p.String("separator")
-	b, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
+func kvSettings(p probes.Params) []setting {
+	key, sep := p.String("key"), p.String("separator")
 	if sep == "" {
 		sep = "\t"
 	}
-	content := upsertLine(string(b), key+sep+p.String("value"), func(l string) bool {
+	return []setting{{key + sep + p.String("value"), func(l string) bool {
 		if strings.TrimSpace(sep) == "" {
 			f := strings.Fields(l)
 			return len(f) > 0 && f[0] == key
 		}
 		k, _, ok := strings.Cut(l, strings.TrimSpace(sep))
 		return ok && strings.TrimSpace(k) == key
-	})
+	}}}
+}
+
+func (fileKVSet) Apply(_ context.Context, p probes.Params) error {
+	path := p.String("path")
+	content, err := readOr(path, "")
+	if err != nil {
+		return err
+	}
 	mode, uid, gid := existingModeOwner(path, 0o644)
-	return writeAtomic(path, []byte(content), mode, uid, gid)
+	return writeAtomic(path, []byte(withSettings(content, kvSettings(p))), mode, uid, gid)
 }
 
 func (fileKVSet) Restore(_ context.Context, p probes.Params, before State) error {
-	return restoreFile(p.String("path"), before)
+	return restoreSettings(p.String("path"), before, "", kvSettings(p))
 }
 
 // ---- sudoers.defaults --------------------------------------------------------------------
@@ -721,11 +1071,16 @@ func (sudoersDefaults) Capture(_ context.Context, _ probes.Params) (State, error
 	if visudoBinary() == "" {
 		return nil, errors.New("visudo no está disponible (¿sudo instalado?)")
 	}
-	return captureFile(sudoersDropIn)
+	return captureDropIn(sudoersDropIn)
 }
 
-func (sudoersDefaults) Describe(p probes.Params, _ State) string {
-	return fmt.Sprintf("sudoers: Defaults %s  (%s)", p.String("option"), sudoersDropIn)
+func (sudoersDefaults) Describe(p probes.Params, before State) string {
+	return fmt.Sprintf("sudoers: Defaults %s  (%s)", p.String("option"), pathText(capturedPath(before, sudoersDropIn)))
+}
+
+func sudoersSettings(p probes.Params) []setting {
+	line := "Defaults " + p.String("option")
+	return []setting{{line, func(l string) bool { return l == line }}}
 }
 
 // sudoRSUnsupported son las opciones Defaults que sudo-rs no admite (registra
@@ -749,27 +1104,31 @@ func (sudoersDefaults) Apply(ctx context.Context, p probes.Params) error {
 	if platform.SudoImplementation() == platform.TagSudoRS && sudoRSUnsupported[sudoersOptionName(p.String("option"))] {
 		return fmt.Errorf("sudo-rs no admite «Defaults %s»: no se escribe en sudoers", p.String("option"))
 	}
-	before, err := captureFile(sudoersDropIn)
+	file := inUse(sudoersDropIn)
+	before, err := captureFile(file)
 	if err != nil {
 		return err
 	}
-	line := "Defaults " + p.String("option")
-	content := readOrHeader(sudoersDropIn)
-	if !bytes.Contains([]byte(content), []byte(line+"\n")) {
-		content = strings.TrimRight(content, "\n") + "\n" + line + "\n"
+	content, err := readOr(file, dropInHeader)
+	if err != nil {
+		return err
 	}
-	if err := writeAtomic(sudoersDropIn, []byte(content), 0o440, 0, 0); err != nil {
+	if err := writeAtomic(file, []byte(withSettings(content, sudoersSettings(p))), 0o440, 0, 0); err != nil {
 		return err
 	}
 	// Un sudoers inválido puede dejar el sistema sin sudo: se valida y,
 	// si falla, se restaura de inmediato.
-	if _, err := run(ctx, visudoBinary(), "-c", "-q", "-f", sudoersDropIn); err != nil {
-		_ = restoreFile(sudoersDropIn, before)
+	if _, err := run(ctx, visudoBinary(), "-c", "-q", "-f", file); err != nil {
+		_ = restoreFile(file, before)
 		return fmt.Errorf("sudoers inválido, cambio deshecho: %w", err)
 	}
 	return nil
 }
 
-func (sudoersDefaults) Restore(_ context.Context, _ probes.Params, before State) error {
-	return restoreFile(sudoersDropIn, before)
+func (sudoersDefaults) Restore(_ context.Context, p probes.Params, before State) error {
+	file, err := capturedPath(before, sudoersDropIn)
+	if err != nil {
+		return err
+	}
+	return restoreSettings(file, before, dropInHeader, sudoersSettings(p))
 }

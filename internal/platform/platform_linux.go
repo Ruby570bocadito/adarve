@@ -31,7 +31,9 @@ func detect(info *Info) {
 	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		info.Kernel = strings.TrimSpace(string(b))
 	}
-	info.Container = InContainer()
+	if info.Container = InContainer(); info.Container {
+		info.Tags = append(info.Tags, TagContainer)
+	}
 	info.Role = "server"
 	if isGraphical() {
 		info.Role = "workstation"
@@ -51,6 +53,19 @@ var SudoImplementation = sync.OnceValue(func() string {
 	}
 	return sudoImpl(sudo, sudoVersion(sudo))
 })
+
+// PackageManager es la base de datos de paquetes de esta distribución ("dpkg",
+// "rpm" o "" si no se sabe). Mirar qué herramienta está instalada no basta:
+// Fedora ofrece dpkg y Debian ofrece rpm, y a la que no es la suya le consta
+// que no hay ningún paquete.
+var PackageManager = sync.OnceValue(func() string {
+	b, _ := os.ReadFile("/etc/os-release")
+	m := ParseOSRelease(string(b))
+	return packageManager(linuxTags(m["ID"], m["ID_LIKE"]))
+})
+
+// SudoVersion es la primera línea de "sudo --version" ("" si falla).
+var SudoVersion = sync.OnceValue(func() string { return sudoVersion("/usr/bin/sudo") })
 
 // sudoVersion devuelve la primera línea de "<sudo> --version" ("" si falla).
 func sudoVersion(bin string) string {
@@ -78,12 +93,11 @@ func InContainer() bool {
 		return string(b)
 	}
 	// /proc/1/environ solo es legible como root; sin él quedan los demás.
-	return containerSignals(read("/proc/1/cgroup"), read("/proc/self/mountinfo"), read("/proc/1/environ"))
+	return containerSignals(read("/proc/1/cgroup"), read("/proc/self/mountinfo"), read("/proc/1/environ"), read("/run/systemd/container"))
 }
 
-// isGraphical considera estación de trabajo un equipo cuyo destino por
-// defecto de systemd es graphical.target: el que fija el administrador en
-// /etc o, si no lo ha cambiado, el de la distribución.
+// isGraphical considera estación de trabajo un equipo que arranca con un
+// escritorio.
 func isGraphical() bool {
 	return graphicalTarget(os.Readlink)
 }

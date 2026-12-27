@@ -1,6 +1,6 @@
 # adarve.surface/v1 · surface.Report · json
 # superficie de ataque (adarve surface --format json)
-# Generado por internal/compat (go test ./internal/compat -update). Ver docs/16-formatos-y-compatibilidad.md.
+# Generado por internal/compat (go test ./internal/compat -update). Ver docs/formatos.md.
 admins: lista
 admins[].kind: texto (opcional)
 admins[].name: texto
@@ -34,6 +34,7 @@ firewall.inbound_rules: número
 firewall.input_policy: texto (opcional)
 firewall.profiles: lista
 firewall.profiles[].active: booleano
+firewall.profiles[].block_all: booleano (opcional)
 firewall.profiles[].block_inbound: booleano
 firewall.profiles[].enabled: booleano
 firewall.profiles[].name: texto

@@ -156,10 +156,17 @@ references:
   mitre_mitigations: [M1026, M1027]
   mitre_techniques: [T1550.002, T1078.003]
 check:
+  # Windows LAPS usa la primera de estas claves que tenga ajustes y no los
+  # mezcla: un 0 en la de Intune anula lo que diga la GPO.
   any:
-    - {label: Windows LAPS (GPO), probe: registry, path: HKLM\SOFTWARE\Microsoft\Policies\LAPS, name: BackupDirectory, op: in, expected: [1, 2]}
-    - {label: Windows LAPS (Intune/CSP), probe: registry, path: HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\LAPS, name: BackupDirectory, op: in, expected: [1, 2]}
-    - {label: LAPS heredado, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd, name: AdmPwdEnabled, op: eq, expected: 1}
+    - {label: Windows LAPS (Intune/CSP), probe: registry, path: HKLM\SOFTWARE\Microsoft\Policies\LAPS, name: BackupDirectory, op: in, expected: [1, 2]}
+    - all:
+        - {label: sin Intune, probe: registry, path: HKLM\SOFTWARE\Microsoft\Policies\LAPS, name: BackupDirectory, op: absent}
+        - {label: Windows LAPS (GPO), probe: registry, path: HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\LAPS, name: BackupDirectory, op: in, expected: [1, 2]}
+    - all:
+        - {label: sin Intune, probe: registry, path: HKLM\SOFTWARE\Microsoft\Policies\LAPS, name: BackupDirectory, op: absent}
+        - {label: sin GPO, probe: registry, path: HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\LAPS, name: BackupDirectory, op: absent}
+        - {label: LAPS heredado, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd, name: AdmPwdEnabled, op: eq, expected: 1}
 remediation:
   summary: Configurar Windows LAPS con copia de la contraseña en Active Directory o Entra ID.
   gpo: Computer Configuration > Administrative Templates > System > LAPS > Configure password backup directory

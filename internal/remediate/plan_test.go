@@ -42,7 +42,9 @@ func (memProbe) Collect(_ context.Context, p probes.Params) (probes.Observation,
 	return probes.Observation{Found: true, Fields: map[string]any{"value": v}}, nil
 }
 
-// memSetter escribe en el almacén. "broken" falla al aplicar; "noop" no hace nada.
+// memSetter escribe en el almacén. "broken" falla al aplicar; "noop" no hace
+// nada; "ctrl-c" recibe un Ctrl+C mientras aplica. Como las órdenes de verdad,
+// no hace nada con el contexto ya cancelado.
 type memSetter struct{}
 
 func (memSetter) Type() string { return "mem.set" }
@@ -60,11 +62,20 @@ func (memSetter) Capture(_ context.Context, p probes.Params) (State, error) {
 	return State{"exists": ok, "value": v}, nil
 }
 func (memSetter) Describe(p probes.Params, b State) string { return p.String("key") }
-func (memSetter) Apply(_ context.Context, p probes.Params) error {
+func (memSetter) Apply(ctx context.Context, p probes.Params) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	switch p.String("mode") {
 	case "broken":
 		memSet(p.String("key"), "a-medias")
 		return errors.New("fallo simulado")
+	case "ctrl-c-broken":
+		memSet(p.String("key"), "a-medias")
+		ctrlC()
+		return errors.New("fallo simulado")
+	case "ctrl-c":
+		ctrlC()
 	case "noop", "skiplater":
 		return nil
 	case "breakstore":
@@ -79,7 +90,10 @@ func (memSetter) Apply(_ context.Context, p probes.Params) error {
 	memSet(p.String("key"), p.String("value"))
 	return nil
 }
-func (memSetter) Restore(_ context.Context, p probes.Params, b State) error {
+func (memSetter) Restore(ctx context.Context, p probes.Params, b State) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if p.String("mode") == "stuck" {
 		return errors.New("restauración imposible")
 	}
@@ -96,6 +110,7 @@ var (
 	captures    = map[string]int{}
 	brokenStore *Store
 	brokenFile  string
+	ctrlC       func()
 )
 
 func init() {
@@ -217,6 +232,36 @@ func TestRemoteAccessNotConfirmed(t *testing.T) {
 	}
 	if items[0].Outcome != OutcomeReverted {
 		t.Errorf("outcome %q", items[0].Outcome)
+	}
+}
+
+// Si el dead-man switch no se puede armar, el acceso remoto no se toca; lo
+// demás se aplica.
+func TestRemoteNotAppliedWithoutDeadman(t *testing.T) {
+	memSys = map[string]string{"r": "0", "n": "0"}
+	rules := []*rule.Rule{
+		memRule("T-R-001", "r", "1", "low", "remote-access", act("r", "1", "")),
+		memRule("T-N-001", "n", "1", "low", "", act("n", "1", "")),
+	}
+	ctx := context.Background()
+	items := BuildPlan(ctx, engine.New().Run(ctx, rules, nil), Options{Wave: 1, IncludeRemote: true})
+	x, st := newExecutor(t)
+	x.ConfirmRemote = func(time.Duration) bool { t.Error("no hay nada que confirmar"); return true }
+	x.ArmDeadman = func(string, time.Duration) error { return errors.New("la sesión no lo permite") }
+	x.DeadmanTimeout = time.Minute
+	m, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := memGet("r")
+	n, _ := memGet("n")
+	if r != "0" || n != "1" || m.Status != StatusPartial {
+		t.Errorf("remoto = %q, normal = %q, cambio %s", r, n, m.Status)
+	}
+	for _, o := range m.Rules {
+		if o.RuleID == "T-R-001" && (o.Outcome != OutcomeFailed || !strings.Contains(o.Message, "la sesión no lo permite")) {
+			t.Errorf("resultado: %+v", o)
+		}
 	}
 }
 
@@ -371,6 +416,37 @@ func TestGPOManagedSkipped(t *testing.T) {
 	}
 }
 
+// Las acciones con un when que el equipo no cumple ni se planifican ni
+// cuentan para decidir si el valor lo gestiona una GPO.
+func TestPlanSkipsActionsForOtherHosts(t *testing.T) {
+	memSys = map[string]string{"w": "0"}
+	on := func(a rule.Action, tags ...string) rule.Action { a.When = tags; return a }
+	policy := rule.Action{Type: "registry.set", Params: map[string]any{"path": `HKLM\SOFTWARE\Policies\X`, "name": "Y", "value": 1}}
+	plan := func(acts ...rule.Action) *Item {
+		ctx := context.Background()
+		res := engine.New().Run(ctx, []*rule.Rule{memRule("T-W-001", "w", "2", "low", "", acts...)}, nil)
+		return BuildPlan(ctx, res, Options{Wave: 1, DomainJoined: true, HostTags: []string{"windows", "windows-build-22621"}})[0]
+	}
+	it := plan(on(act("w", "2", ""), "windows-build-22621"), on(act("w", "1", ""), "!windows-build-22621"), on(policy, "windows-dc"))
+	if it.Status != ItemPlanned || len(it.Steps) != 1 || it.Steps[0].Action.Params["value"] != "2" {
+		t.Fatalf("plan: %+v", it)
+	}
+	if it.Steps[0].Action.When != nil {
+		t.Error("el manifiesto no necesita el when: ya se ha decidido")
+	}
+	x, st := newExecutor(t)
+	if _, err := x.Execute(context.Background(), st.NewManifest("h", "p", "test", 1), []*Item{it}); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := memGet("w"); v != "2" || it.Outcome != OutcomeVerified {
+		t.Errorf("w = %q, %s", v, it.Outcome)
+	}
+	memSys = map[string]string{"w": "0"}
+	if it = plan(on(policy, "windows-dc")); it.Status != ItemManual || !strings.Contains(it.Reason, "windows-dc") {
+		t.Errorf("sin acciones para este equipo: %s %q", it.Status, it.Reason)
+	}
+}
+
 func TestValidateAction(t *testing.T) {
 	ok := []rule.Action{
 		{Type: "registry.set", Params: map[string]any{"path": `HKLM\SOFTWARE\X`, "name": "Y", "value": 1}},
@@ -381,7 +457,7 @@ func TestValidateAction(t *testing.T) {
 		{Type: "sshd.set", Params: map[string]any{"key": "PermitRootLogin", "value": "no"}},
 		{Type: "file.mode", Params: map[string]any{"path": "/etc/shadow", "mode": "0640", "group": []any{"shadow", "root"}}},
 		{Type: "sudoers.defaults", Params: map[string]any{"option": "use_pty"}},
-		{Type: "firewall.remote_address", Params: map[string]any{"rule": `TCP Query User{AAB2B01C-3855-4816-88B1-0F4AB4DC07A0}C:\program files\ninjatrader 8\bin\ninjatrader.exe`, "remote": "LocalSubnet"}},
+		{Type: "firewall.remote_address", Params: map[string]any{"rule": `TCP Query User{AAB2B01C-3855-4816-88B1-0F4AB4DC07A0}C:\program files\facturas 8\bin\facturas.exe`, "remote": "LocalSubnet"}},
 		{Type: "firewall.remote_address", Params: map[string]any{"rule": "RemoteDesktop-UserMode-In-TCP", "remote": "LocalSubnet"}},
 	}
 	for _, a := range ok {
@@ -567,28 +643,40 @@ func TestPolicyManagedSecpolAuditpol(t *testing.T) {
 			t.Errorf("%s debe considerarse gestionado por GPO en un equipo de dominio", typ)
 		}
 	}
-	if managedByPolicy([]rule.Action{{Type: "registry.set", Params: map[string]any{"path": `HKLM\SYSTEM\X`}}}) {
-		t.Error("una clave fuera de Policies no es de directiva")
+	const lsa = `HKLM\SYSTEM\CurrentControlSet\Control\Lsa`
+	for value, want := range map[[2]string]bool{
+		{`HKLM\SYSTEM\X`, "Y"}:            false,
+		{`HKLM\SOFTWARE\Policies\X`, "Y"}: true,
+		{lsa, "LmCompatibilityLevel"}:     true, // opción de seguridad
+		{strings.ToLower(strings.Replace(lsa, "HKLM", "HKEY_LOCAL_MACHINE", 1)), "NOLMHASH"}: true, // el registro no distingue mayúsculas
+		{lsa, "RunAsPPL"}:             false,
+		{lsa + `\MSV1_0`, "NoLMHash"}: false,
+		{`HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters`, "LDAPServerIntegrity"}: true,
+	} {
+		if got := managedByPolicy([]rule.Action{{Type: "registry.set", Params: map[string]any{"path": value[0], "name": value[1]}}}); got != want {
+			t.Errorf("%s: %v, quiero %v", value, got, want)
+		}
 	}
 }
 
-func TestLockStaleByPID(t *testing.T) {
+func TestLockIsExclusive(t *testing.T) {
 	st := &Store{Dir: t.TempDir()}
 	unlock, err := st.Lock()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Lock(); err == nil {
-		t.Error("el bloqueo de un proceso vivo no debe poder tomarse")
+		t.Error("el bloqueo tomado no debe poder tomarse otra vez")
 	}
 	unlock()
-	// Bloqueo de un proceso que ya no existe: se toma aunque sea reciente.
-	if err := os.WriteFile(filepath.Join(st.Dir, ".lock"), []byte("2147483600 2026-01-01T00:00:00Z\n"), 0o640); err != nil {
+	// Un fichero de bloqueo que quedó en disco (proceso muerto, reinicio)
+	// no bloquea: lo que cuenta es el bloqueo del sistema.
+	if err := os.WriteFile(filepath.Join(st.Dir, ".lock"), []byte("1 2026-01-01T00:00:00Z\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	unlock, err = st.Lock()
 	if err != nil {
-		t.Fatalf("un bloqueo abandonado debe recuperarse: %v", err)
+		t.Fatalf("un fichero de bloqueo sin dueño no debe bloquear: %v", err)
 	}
 	unlock()
 }
@@ -626,6 +714,7 @@ func TestValidateBefore(t *testing.T) {
 	sec := rule.Action{Type: "secpol.set", Params: map[string]any{"section": "System Access", "key": "MinimumPasswordLength", "value": 14}}
 	fm := rule.Action{Type: "file.mode", Params: map[string]any{"path": "/etc/shadow", "mode": "0640"}}
 	fw := rule.Action{Type: "firewall.remote_address", Params: map[string]any{"rule": "X", "remote": "LocalSubnet"}}
+	asr := rule.Action{Type: "defender.asr", Params: map[string]any{"guid": "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2", "mode": "block"}}
 	sub := `SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_{ABC}`
 	ok := []struct {
 		a rule.Action
@@ -637,6 +726,7 @@ func TestValidateBefore(t *testing.T) {
 		{fm, State{"path": "/etc/shadow", "mode": float64(0o640), "uid": float64(0), "gid": float64(42)}},
 		{fw, State{"remote": "Any"}},
 		{fw, State{"remote": "10.0.0.0/8,LocalSubnet"}},
+		{asr, State{"present": true, "mode": 5.0}}, // en la lista, sin configurar
 	}
 	for _, c := range ok {
 		if err := ValidateBefore(c.a, c.b); err != nil {
@@ -651,6 +741,7 @@ func TestValidateBefore(t *testing.T) {
 		{reg, State{"values": []any{map[string]any{"sub": `SOFTWARE\Microsoft\Windows\CurrentVersion\Run`, "exists": true, "type": "SZ", "value": "evil.exe"}}}},
 		{reg, State{"values": []any{map[string]any{"sub": sub, "exists": true, "type": "BINARY", "value": "00"}}}},
 		{reg, State{"values": []any{map[string]any{"sub": sub, "exists": true, "type": "DWORD", "value": "99999999999"}}}},
+		{asr, State{"present": true, "mode": 3.0}},
 		// Inyección en la plantilla de secedit.
 		{sec, State{"exists": true, "value": "1\r\n[Privilege Rights]\r\nSeDebugPrivilege = *S-1-1-0"}},
 		// chmod de un fichero que no es el de la acción.
@@ -693,5 +784,174 @@ func TestValidateActionParams(t *testing.T) {
 	}
 	if rule.ActionOS == nil || rule.ActionOS("registry.set") != "windows" || rule.ActionOS("sysctl.set") != "linux" {
 		t.Error("rule.ActionOS debe reflejar Spec.OS")
+	}
+}
+
+// Si el acceso remoto no se confirma y deshacerlo falla, no se anuncia como
+// revertido: el resultado es un fallo con instrucciones y el evento lleva el
+// error.
+func TestRemoteRevertFailureIsReported(t *testing.T) {
+	memSys = map[string]string{"r": "0"}
+	rules := []*rule.Rule{memRule("T-R-001", "r", "atascado", "low", "remote-access", act("r", "atascado", "stuck"))}
+	ctx := context.Background()
+	items := BuildPlan(ctx, engine.New().Run(ctx, rules, nil), Options{Wave: 1, IncludeRemote: true})
+	x, st := newExecutor(t)
+	x.ArmDeadman = func(string, time.Duration) error { return nil }
+	x.ConfirmRemote = func(time.Duration) bool { return false }
+	x.DeadmanTimeout = time.Minute
+	var revertErr error
+	sawRevert := false
+	x.Events = func(e Event) {
+		if e.Kind == "remote-reverted" {
+			sawRevert, revertErr = true, e.Err
+		}
+	}
+	m, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawRevert || revertErr == nil {
+		t.Errorf("el evento remote-reverted debe llevar el error (visto %v, err %v)", sawRevert, revertErr)
+	}
+	if items[0].Outcome != OutcomeFailed || !strings.Contains(items[0].Message, "NO se pudo deshacer") ||
+		!strings.Contains(items[0].Message, m.ID) {
+		t.Errorf("outcome %q, mensaje %q", items[0].Outcome, items[0].Message)
+	}
+}
+
+// Un remoto que sí se deshace sigue saliendo como revertido y sin error.
+func TestRemoteRevertSuccessHasNoError(t *testing.T) {
+	memSys = map[string]string{"r": "0"}
+	rules := []*rule.Rule{memRule("T-R-001", "r", "1", "low", "remote-access", act("r", "1", ""))}
+	ctx := context.Background()
+	items := BuildPlan(ctx, engine.New().Run(ctx, rules, nil), Options{Wave: 1, IncludeRemote: true})
+	x, st := newExecutor(t)
+	x.ArmDeadman = func(string, time.Duration) error { return nil }
+	x.ConfirmRemote = func(time.Duration) bool { return false }
+	x.DeadmanTimeout = time.Minute
+	var revertErr error
+	x.Events = func(e Event) {
+		if e.Kind == "remote-reverted" {
+			revertErr = e.Err
+		}
+	}
+	if _, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items); err != nil {
+		t.Fatal(err)
+	}
+	if revertErr != nil || items[0].Outcome != OutcomeReverted {
+		t.Errorf("err %v, outcome %q", revertErr, items[0].Outcome)
+	}
+}
+
+// Con Ctrl+C, el control que se está aplicando termina (o se deshace, si
+// falla) y no se empieza ninguno más.
+func TestInterruptBetweenItems(t *testing.T) {
+	for _, c := range []struct{ mode, outcome, value, status string }{
+		{"ctrl-c", OutcomeVerified, "1", StatusPartial},
+		{"ctrl-c-broken", OutcomeFailed, "0", StatusFailed},
+	} {
+		t.Run(c.mode, func(t *testing.T) {
+			memSys = map[string]string{"a": "0", "b": "0", "r": "0"}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctrlC = cancel
+			items := BuildPlan(ctx, engine.New().Run(ctx, []*rule.Rule{
+				memRule("T-A-001", "a", "1", "low", "", act("a", "1", c.mode)),
+				memRule("T-B-001", "b", "1", "low", "", act("b", "1", "")),
+				memRule("T-R-001", "r", "1", "low", "remote-access", act("r", "1", "")),
+			}, nil), Options{Wave: 1, IncludeRemote: true})
+			x, st := newExecutor(t)
+			x.ArmDeadman = func(string, time.Duration) error { t.Error("sin nada que aplicar no se arma"); return nil }
+			x.ConfirmRemote = func(time.Duration) bool { t.Error("no hay nada que confirmar"); return false }
+			x.DeadmanTimeout = time.Minute
+			m, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v, _ := memGet("a"); v != c.value || items[0].Outcome != c.outcome || strings.Contains(items[0].Message, "NO se pudo") {
+				t.Errorf("a = %q (%s: %s), quiero %q (%s)", v, items[0].Outcome, items[0].Message, c.value, c.outcome)
+			}
+			for i, k := range []string{"b", "r"} {
+				if v, _ := memGet(k); v != "0" || items[i+1].Outcome != OutcomeInterrupted {
+					t.Errorf("%s = %q (%s): no debía empezarse", k, v, items[i+1].Outcome)
+				}
+			}
+			loaded, err := st.Load(m.ID)
+			if err != nil || loaded.Status != c.status || len(loaded.Rules) != 3 {
+				t.Errorf("guardado: %v, estado %q con %d controles", err, loaded.Status, len(loaded.Rules))
+			}
+		})
+	}
+}
+
+// Ctrl+C mientras se pregunta por el acceso remoto: sin confirmar, se deshace
+// de verdad (con el contexto ya cancelado) y se desarma el dead-man switch.
+func TestInterruptWhileConfirming(t *testing.T) {
+	memSys = map[string]string{"r": "0"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rules := []*rule.Rule{memRule("T-R-001", "r", "1", "low", "remote-access", act("r", "1", ""))}
+	items := BuildPlan(ctx, engine.New().Run(ctx, rules, nil), Options{Wave: 1, IncludeRemote: true})
+	x, st := newExecutor(t)
+	x.ArmDeadman = func(string, time.Duration) error { return nil }
+	disarmed := false
+	x.DisarmDeadman = func(string) { disarmed = true }
+	x.ConfirmRemote = func(time.Duration) bool { cancel(); return false }
+	x.DeadmanTimeout = time.Minute
+	m, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := memGet("r"); v != "0" || m.Pending() != 0 || m.Confirmed {
+		t.Errorf("r = %q, pendientes %d, confirmado %v: debe quedar deshecho", v, m.Pending(), m.Confirmed)
+	}
+	if !disarmed || items[0].Outcome != OutcomeReverted || !strings.Contains(items[0].Message, "interrumpió") {
+		t.Errorf("desarmado %v, %s: %s", disarmed, items[0].Outcome, items[0].Message)
+	}
+}
+
+// Un cambio de acceso remoto que falla y no se puede deshacer no llega a
+// preguntarse, pero el acceso ha cambiado: no se da por confirmado y el
+// dead-man switch sigue armado.
+func TestDeadmanStaysArmedAfterFailedRemoteItem(t *testing.T) {
+	memSys = map[string]string{"r": "0"}
+	ctx := context.Background()
+	rules := []*rule.Rule{memRule("T-R-001", "r", "1", "low", "remote-access", act("r", "1", "stuck"))}
+	items := BuildPlan(ctx, engine.New().Run(ctx, rules, nil), Options{Wave: 1, IncludeRemote: true})
+	x, st := newExecutor(t)
+	x.ArmDeadman = func(string, time.Duration) error { return nil }
+	x.DisarmDeadman = func(string) { t.Error("queda acceso remoto sin deshacer: no se puede desarmar") }
+	x.ConfirmRemote = func(time.Duration) bool { t.Error("no quedó nada en pie que confirmar"); return true }
+	x.DeadmanTimeout = time.Minute
+	m, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Confirmed || m.Pending() != 1 || items[0].Outcome != OutcomeNotEffective {
+		t.Errorf("confirmado %v, pendientes %d, %s", m.Confirmed, m.Pending(), items[0].Outcome)
+	}
+}
+
+// Sin dead-man switch no se toca el acceso remoto, y se dice por qué.
+func TestDeadmanNotArmedIsReported(t *testing.T) {
+	memSys = map[string]string{"r": "0"}
+	ctx := context.Background()
+	rules := []*rule.Rule{memRule("T-R-001", "r", "1", "low", "remote-access", act("r", "1", ""))}
+	items := BuildPlan(ctx, engine.New().Run(ctx, rules, nil), Options{Wave: 1, IncludeRemote: true})
+	x, st := newExecutor(t)
+	x.ArmDeadman = func(string, time.Duration) error { return errors.New("sin systemd") }
+	x.ConfirmRemote = func(time.Duration) bool { t.Error("no hay nada que confirmar"); return true }
+	x.DeadmanTimeout = time.Minute
+	told := ""
+	x.Events = func(e Event) {
+		if e.Kind == "failed" {
+			told = e.Item.Message
+		}
+	}
+	if _, err := x.Execute(ctx, st.NewManifest("h", "p", "test", 1), items); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := memGet("r"); v != "0" || !strings.Contains(told, "sin systemd") {
+		t.Errorf("r = %q, aviso %q", v, told)
 	}
 }

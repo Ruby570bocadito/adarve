@@ -13,6 +13,7 @@
 set -euo pipefail
 
 E="${1:?uso: install-linux.sh <carpeta de mkmirror>}"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 [ "$(id -u)" -eq 0 ] || { echo "necesita root" >&2; exit 1; }
 [ "${CI:-}" = "true" ] || [ "${ADARVE_E2E_OK:-}" = "1" ] || { echo "modifica el sistema: solo en CI (o con ADARVE_E2E_OK=1)" >&2; exit 1; }
 
@@ -46,12 +47,14 @@ SERVER=$!
 trap 'kill $SERVER 2>/dev/null || true' EXIT
 for _ in $(seq 1 50); do curl -fsS "$URL/latest/download/version.txt" >/dev/null 2>&1 && break; sleep 0.1; done
 
-# fake_bastion simula una instalación de Bastion con su ronda diaria a las 07:45.
+# fake_bastion simula una instalación de Bastion con su ronda diaria a las
+# 07:45, el config.yaml que escribía "bastion init" y reglas propias.
 fake_bastion() {
   cp /bin/true /usr/local/bin/bastion
   mkdir -p /var/lib/bastion/reports /etc/bastion
   echo '{"schema":"bastion.report/v1"}' > /var/lib/bastion/reports/antiguo.json
-  echo 'profile: auto' > /etc/bastion/config.yaml
+  cp "$REPO/internal/config/testdata/bastion-linux.yaml" /etc/bastion/config.yaml
+  cp -r "$REPO/rules/testdata/v1/rules.d" /etc/bastion/
   printf '[Service]\nType=oneshot\nExecStart=/usr/local/bin/bastion schedule run\n' > /etc/systemd/system/bastion-scan.service
   printf '[Timer]\nOnCalendar=*-*-* 07:45:00\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/bastion-scan.timer
   systemctl daemon-reload
@@ -79,6 +82,8 @@ check "informes trasladados a /var/lib/adarve" test -f /var/lib/adarve/reports/a
 check "/var/lib/bastion retirado" absent /var/lib/bastion
 check "configuración trasladada a /etc/adarve" test -f /etc/adarve/config.yaml
 check "/etc/bastion retirado" absent /etc/bastion
+refuse "config.yaml no apunta a las carpetas de Bastion" grep -E "^[^#]*/(etc|lib)/bastion" /etc/adarve/config.yaml
+check "reglas propias de Bastion cargadas" "$BIN" rules show EMP-LNX-001 --no-color
 check "binario de Bastion retirado" absent /usr/local/bin/bastion
 check "temporizador de Bastion retirado" absent /etc/systemd/system/bastion-scan.timer
 check "ronda diaria de Adarve a las 07:45" timer_at /etc/systemd/system/adarve-scan.timer 07:45
@@ -100,6 +105,8 @@ refuse "--insecure no acepta una firma inválida" "${INSTALL[@]}" --version v9.9
 refuse "rechaza una release sin firma" "${INSTALL[@]}" --version v9.9.6 --force
 refuse "update rechaza una firma inválida" "$BIN" update --releases-url "$URL" --version v9.9.7 --force --no-color
 refuse "update rechaza una release sin firma" "$BIN" update --releases-url "$URL" --version v9.9.6 --force --no-color
+refuse "rechaza una versión firmada con la etiqueta de otra" "${INSTALL[@]}" --version v9.9.5 --force
+refuse "update rechaza una versión firmada con la etiqueta de otra" "$BIN" update --releases-url "$URL" --version v9.9.5 --force --no-color
 expect_version 9.9.9
 
 step "5. Release sin firma con --insecure (versiones anteriores a la firma)"
@@ -115,6 +122,12 @@ refuse "--local sin checksums.txt.sig rechazado" "${INSTALL[@]}" --local "$archi
 mv "$E/local/sig.bak" "$E/local/checksums.txt.sig"
 
 step "7. Desinstalar"
+# Un cambio del acceso remoto sin confirmar: su dead-man switch sigue armado.
+mkdir -p /etc/systemd/system/multi-user.target.wants
+ln -s ../adarve-deadman@.service /etc/systemd/system/multi-user.target.wants/adarve-deadman@chg-20000101-000000.service
+refuse "no desinstala con un cambio del acceso remoto sin confirmar" "${INSTALL[@]}" --uninstall
+check "sigue instalado" test -x "$BIN"
+rm /etc/systemd/system/multi-user.target.wants/adarve-deadman@chg-20000101-000000.service
 "${INSTALL[@]}" --uninstall < /dev/null
 check "binario eliminado" absent "$BIN"
 check "ronda diaria retirada" absent /etc/systemd/system/adarve-scan.timer
@@ -122,5 +135,13 @@ check "datos conservados sin --purge" test -d /var/lib/adarve
 "${INSTALL[@]}" --uninstall --purge < /dev/null
 check "--purge borra los datos" absent /var/lib/adarve
 check "--purge borra la configuración" absent /etc/adarve
+
+step "8. Migrar desde un Bastion con la ronda diaria desactivada"
+fake_bastion
+systemctl disable --now bastion-scan.timer >/dev/null 2>&1
+"${INSTALL[@]}" --version v9.9.8 < /dev/null
+check "ronda de Bastion retirada" absent /etc/systemd/system/bastion-scan.timer
+check "la de Adarve no se activa sola" absent /etc/systemd/system/adarve-scan.timer
+"${INSTALL[@]}" --uninstall --purge < /dev/null
 
 printf '\n\033[1;32mInstalador de Linux: todo correcto\033[0m\n'

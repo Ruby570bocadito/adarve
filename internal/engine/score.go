@@ -52,10 +52,10 @@ type CategoryScore struct {
 // Score resume la postura de seguridad del equipo.
 //
 // Valor = Σ peso(superados) / Σ peso(superados + fallidos) × 100, con pesos
-// crítico 10, alto 5, medio 3, bajo 1. Los errores, los no evaluados por
-// falta de privilegios, las excepciones vigentes, los de revisión manual y
-// los "no aplica" no cuentan; si hay errores o no evaluados la puntuación se
-// marca como parcial.
+// crítico 10, alto 5, medio 3, bajo 1, y 99 como máximo mientras falle algo.
+// Los errores, los no evaluados por falta de privilegios, las excepciones
+// vigentes, los de revisión manual y los "no aplica" no cuentan; si hay
+// errores o no evaluados la puntuación se marca como parcial.
 // Si no hay ningún control superado ni fallido (todo error, no evaluado o
 // no aplica) no hay puntuación: Scored es false, Value 0 y Grade "N/A".
 type Score struct {
@@ -121,23 +121,34 @@ func ComputeScore(results []Result) Score {
 }
 
 // pct es el porcentaje redondeado; ok es false si no hay nada que puntuar.
+// 100 significa que no falla nada: con un control bajo pendiente entre muchos,
+// 99,6 se queda en 99.
 func pct(got, max int) (int, bool) {
 	if max == 0 {
 		return 0, false
 	}
-	return (got*100 + max/2) / max, true
+	v := (got*100 + max/2) / max
+	if v == 100 && got < max {
+		v = 99
+	}
+	return v, true
 }
 
+// GradeStep es la puntuación mínima de una calificación.
+type GradeStep struct {
+	Min   int    `json:"min"`
+	Grade string `json:"grade"`
+}
+
+// Grades son las calificaciones, de la mejor a la peor. La consola las
+// recibe de aquí para no repetir los umbrales.
+var Grades = []GradeStep{{90, "A"}, {80, "B"}, {70, "C"}, {60, "D"}, {0, "F"}}
+
 func grade(v int) string {
-	switch {
-	case v >= 90:
-		return "A"
-	case v >= 80:
-		return "B"
-	case v >= 70:
-		return "C"
-	case v >= 60:
-		return "D"
+	for _, g := range Grades {
+		if v >= g.Min {
+			return g.Grade
+		}
 	}
 	return "F"
 }
@@ -154,6 +165,10 @@ type Report struct {
 	DurationMs int64         `json:"duration_ms"`
 	Score      Score         `json:"score"`
 	Results    []Result      `json:"results"`
+	// Filtered indica que solo se evaluó una parte del perfil (--rule o
+	// --category): su puntuación no es la del equipo, y no sirve de base para
+	// comparar los escaneos siguientes.
+	Filtered bool `json:"filtered,omitempty"`
 	// Changes compara con el último escaneo guardado del mismo perfil.
 	Changes *Changes `json:"changes,omitempty"`
 }

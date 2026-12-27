@@ -1,0 +1,179 @@
+/* La costa. Un tono, una cara: de noche los da la luna y de día, el sol. */
+:root { --z: 1; --margin: 0px; }
+@media (min-width: 1280px) and (min-height: 860px) { .strip-full { --z: 1.1; } }
+@media (min-width: 1720px) and (min-height: 1000px) { .strip-full { --z: 1.4; } }
+:root, :root[data-theme="dark"] {
+  --t-light: #a29d96; --t-mid: #6d6862; --t-dark: #46423d; --t-deep: #322f2b; --t-edge: #bdb8b1; --t-hole: #0f0e0d;
+  --t-rim: #cbc7c1; --t-inner: #282522; --t-roof: #7d7771; --t-bush: #2b2926; --t-log: #0f0e0d; --t-rope: #b0aba4;
+  --g-far: #201e1c; --g-far-lit: #2a2724; --g-hill: #1a1917; --g-hill-lit: #24221f; --g-land: #302d2a;
+  --g-lit: #4c4843; --g-shade: #25221f; --g-deep: #1b1917; --g-way: #5f5a53; --g-sand: #56514b; --w-foam: #5d5852;
+  --w-line: #24221f; --w-stone: #3a3632; --w-crest: #aaa59e; --f-0: #7a2208; --f-1: #dc3f0e; --f-2: #ff8a26;
+  --f-3: #ffd873; --glow: #a8380f; --rim-lit: #ffb67d; --m-1: #514d48; --m-2: #7d7770; --wisp: #837e77;
+  --pole: #bdb8b1;
+}
+:root[data-theme="light"] {
+  --t-light: #ffffff; --t-mid: #d5dbdc; --t-dark: #a0a9ab; --t-deep: #7f898b; --t-edge: #eef1f1; --t-hole: #262b2c;
+  --t-rim: #ffffff; --t-inner: #6b7476; --t-roof: #c4cacb; --t-bush: #6b7677; --t-log: #3b4243; --t-rope: #4c5455;
+  --g-far: #dbe1e2; --g-far-lit: #e5eaeb; --g-hill: #c5cdcf; --g-hill-lit: #d4dadc; --g-land: #a3adaf;
+  --g-lit: #d3dadb; --g-shade: #8a9597; --g-deep: #717c7f; --g-way: #f4f6f7; --g-sand: #eff2f3; --w-foam: #ffffff;
+  --w-line: #cfd6d8; --w-stone: #c3ccce; --w-crest: #ffffff; --f-0: #e9b8a4; --f-1: #d63c08; --f-2: #ff8a26;
+  --f-3: #ffd873; --glow: #d63c08; --rim-lit: #ffffff; --s-1: #454d4f; --s-2: #6f797b; --m-1: #f7f9f9; --m-2: #d3dadb;
+  --wisp: transparent; --pole: #4c5455;
+}
+
+.coast {
+  --cols: var(--n); --row: calc(214px * var(--z) + 48px); --margin: 26px;
+  display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); padding-inline: var(--margin);
+  position: relative; isolation: isolate;
+}
+.coast-far { --margin: 0px; }
+.tower.tower-rest { display: none; }
+.coast-blank { --row: calc(214px * var(--z)); }
+.tower {
+  position: relative; display: grid; align-content: end; min-width: 0; height: var(--row); color: inherit;
+  text-decoration: none; outline: none;
+}
+.tower-land, .tower-view { position: absolute; top: 0; height: calc(214px * var(--z)); overflow: visible; display: block; pointer-events: none; }
+.tower-land { left: 0; width: 100%; z-index: 0; }
+/* En los extremos, los nombres guardan su margen y la tierra llega hasta el borde. */
+.at-start .tower-land { left: calc(-1 * var(--margin)); width: calc(100% + var(--margin)); }
+.at-end .tower-land { width: calc(100% + var(--margin)); }
+.tower-view { left: 50%; width: calc(100px * var(--z)); margin-left: calc(-50px * var(--z)); z-index: 1; }
+.tower-label {
+  position: relative; z-index: 2; display: grid; justify-items: center; align-content: start; height: 48px;
+  padding: 0 3px; text-align: center; font-size: 12px; line-height: 15px; color: var(--ink-2);
+}
+.tower-name { text-wrap: balance; text-decoration: underline transparent; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.tower.is-at .tower-name, .tower:hover .tower-name { color: var(--ink); text-decoration-color: var(--cold); }
+.tower[aria-current] .tower-name { color: var(--ink); font-weight: var(--bold); text-decoration-color: var(--cold); text-decoration-thickness: 2px; }
+.tower:focus-visible .tower-label { outline: 2px solid var(--cold); outline-offset: -2px; border-radius: 4px; }
+.tower-count { color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.tower-count b { color: var(--fire); font-weight: var(--bold); }
+
+.t-light { fill: var(--t-light); }
+.t-mid { fill: var(--t-mid); }
+.t-dark { fill: var(--t-dark); }
+.t-deep { fill: var(--t-deep); }
+.t-edge { fill: var(--t-edge); }
+.t-hole, .t-slot { fill: var(--t-hole); }
+.t-rim { fill: var(--t-rim); }
+.t-inner { fill: var(--t-inner); }
+.t-roof { fill: var(--t-roof); }
+.t-bush { fill: var(--t-bush); }
+.t-log { fill: var(--t-log); }
+.t-rope { fill: none; stroke: var(--t-rope); stroke-width: .9; }
+.t-pole { fill: var(--pole); }
+.t-flag { fill: var(--ink); }
+.is-burning .t-inner { fill: var(--glow); }
+.is-burning .crown .t-rim { fill: var(--rim-lit); }
+.is-burning .calm .t-inner { fill: var(--t-inner); }
+.is-burning .calm .t-rim { fill: var(--t-rim); }
+.g-far { fill: var(--g-far); }
+.g-far-lit { fill: var(--g-far-lit); }
+.g-hill { fill: var(--g-hill); }
+.g-hill-lit { fill: var(--g-hill-lit); }
+.g-land { fill: var(--g-land); }
+.g-lit { fill: var(--g-lit); }
+.g-shade { fill: var(--g-shade); }
+.g-deep { fill: var(--g-deep); }
+.g-sand { fill: var(--g-sand); }
+.g-way { fill: none; stroke: var(--g-way); stroke-width: 1.3; vector-effect: non-scaling-stroke; }
+.w-line { fill: var(--w-line); }
+.w-foam { fill: var(--w-foam); }
+.w-stone { fill: var(--w-stone); }
+.w-crest { fill: var(--w-crest); }
+.f-0 { fill: var(--f-0); }
+.f-1 { fill: var(--f-1); }
+.f-2 { fill: var(--f-2); }
+.f-3 { fill: var(--f-3); }
+.burn .f-1 { stroke: var(--sky); stroke-width: 1.4; vector-effect: non-scaling-stroke; paint-order: stroke; }
+.m-1 { fill: var(--m-1); }
+.m-2 { fill: var(--m-2); }
+/* Con las torres separadas la niebla se alarga, para que sea un banco y no una columna por torre. */
+.strip-slim .mist, .strip-far .mist { transform: scaleX(1.5); }
+.day { display: none; }
+:root[data-theme="light"] .day { display: inline; }
+.s-1 { fill: var(--s-1); stroke: var(--sky); stroke-width: 1.2; vector-effect: non-scaling-stroke; paint-order: stroke; }
+.s-2 { fill: var(--s-2); }
+
+/* De día manda el humo: de la hoguera solo se ve el ascua, y el agua devuelve gris. */
+:root[data-theme="light"] .reflection .flame path { fill: #8f999b; }
+:root[data-theme="light"] .burn .flame { transform: scale(.46); }
+.t-wisp { fill: none; stroke: var(--wisp); stroke-width: 1.3; stroke-linecap: round; }
+.wisp { opacity: 0; transition: opacity .25s .1s; }
+.wisp.is-in { opacity: 1; }
+
+/* Un fuego se apaga y se enciende con muelle, desde su base. */
+.flame { transform-origin: 0 0; transition: transform .32s var(--spring), opacity .2s; }
+.fire.is-out .flame, :root[data-theme="light"] .burn .is-out .flame { transform: scale(0); opacity: 0; }
+.crest { transform: translateY(14px); opacity: 0; transition: transform .35s var(--settle), opacity .2s; }
+.crest.is-in { transform: none; opacity: 1; }
+
+.walker-at {
+  --col: mod(var(--pos), var(--cols)); position: absolute; z-index: 3;
+  left: calc(var(--margin) + var(--col) / var(--cols) * (100% - 2 * var(--margin)));
+  top: calc(var(--y) * var(--z) * 1px + (var(--pos) - var(--col)) / var(--cols) * var(--row));
+  transition: left .3s linear, top .3s linear;
+}
+.walker { position: absolute; width: 41px; height: 40px; left: -17px; top: -37px; overflow: visible; }
+.v-beam { fill: var(--ink); opacity: .16; }
+.v-cloak { fill: #100f0e; }
+.v-cloak-lit { fill: var(--ink-3); }
+.v-head { fill: var(--ink-2); }
+.v-hat { fill: #100f0e; }
+.v-leg { fill: #100f0e; }
+.v-pole { fill: var(--ink-3); }
+.v-lamp { fill: #fff; }
+.v-lamp-cap { fill: var(--ink-3); }
+
+/* El mar de Exposición. --k encoge el dibujo entero. */
+:root { --k: 1; --alone: 112px; } /* --alone: lo mínimo para el nombre de un alcance con un solo barco */
+.strip-sea { margin-top: 16px; }
+.strip-sea::before { inset: calc(86px * var(--k)) 0 0; }
+.fleet {
+  --sea-height: calc(168px * var(--k)); --cell: calc(var(--sea-height) + 44px); --margin: 18px; position: relative; display: grid;
+  grid-template-columns: var(--cols); padding-right: var(--margin); isolation: isolate;
+}
+.cape-cell, .wall-cell, .ship { position: relative; height: var(--cell); min-width: 0; }
+.cape, .wall { position: absolute; left: 0; top: 0; width: 100%; height: var(--sea-height); overflow: visible; }
+.cape { z-index: 1; }
+.ship { display: grid; align-content: end; color: inherit; text-decoration: none; outline: none; }
+.ship-sea { position: absolute; inset: 0 auto auto 0; width: 100%; height: var(--sea-height); }
+.ship:last-child .ship-sea { width: calc(100% + var(--margin)); }
+.vessel {
+  position: absolute; left: 50%; top: 0; width: calc(140px * var(--k)); height: var(--sea-height);
+  margin-left: calc(-70px * var(--k)); overflow: visible; pointer-events: none;
+}
+.ship-local .vessel { z-index: 2; }
+.ship-label {
+  position: relative; z-index: 2; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center;
+  align-content: start; height: 44px; padding: 0 4px; text-align: center; font-size: 12px; line-height: 16px;
+  color: var(--ink-2);
+}
+.cape-cell .ship-label { position: absolute; inset: auto 0 0; }
+.wall-cell .ship-label { position: absolute; inset: auto -20px 0; color: var(--ink-3); }
+.ship-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ship-label .port {
+  display: block; font-size: 14px; font-weight: 500; color: var(--ink); text-decoration: underline transparent;
+  text-underline-offset: 3px;
+}
+.port i { font-style: normal; font-weight: 400; color: var(--ink-3); }
+.ship.is-at .port, .ship:hover .port { text-decoration-color: var(--cold); }
+.ship:focus-visible .ship-label { outline: 2px solid var(--cold); outline-offset: -1px; border-radius: 4px; }
+.zone-label { position: absolute; z-index: 2; left: 14px; top: 2px; white-space: nowrap; font-size: 12px; line-height: 16px; color: var(--ink-2); }
+.ship:has(.zone-label)::before { content: ""; position: absolute; left: 0; top: 4px; height: 12px; border-left: 1px solid var(--edge); }
+.b-side { fill: var(--t-dark); }
+.b-lit { fill: var(--t-mid); }
+.b-wale { fill: var(--t-deep); }
+.b-port { fill: var(--t-hole); }
+.b-sail { fill: var(--t-mid); }
+.b-sail-lit { fill: var(--t-light); }
+.b-spar { fill: var(--t-dark); }
+.b-yard { fill: none; stroke: var(--t-edge); stroke-width: 1.3; stroke-linecap: round; }
+.b-oar { fill: var(--t-edge); }
+.b-eye { fill: var(--t-rim); }
+/* Lo lejano pierde contraste. */
+.ship-limited { --t-light: #837e78; --t-mid: #5a5651; --t-dark: #3a3733; }
+.ship-filtered { --t-light: #5c5853; --t-mid: #45413d; --t-dark: #34312e; --t-edge: #6a655f; }
+:root[data-theme="light"] .ship-limited { --t-light: #f4f6f6; --t-mid: #c6cdcf; --t-dark: #97a1a3; }
+:root[data-theme="light"] .ship-filtered { --t-light: #d6dcdd; --t-mid: #b7c0c2; --t-dark: #a5afb1; --t-edge: #98a2a4; }

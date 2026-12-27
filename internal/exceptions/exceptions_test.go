@@ -51,6 +51,30 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestValidateNew(t *testing.T) {
+	now := day("2026-10-15").Add(10 * time.Hour)
+	set := func(fn func(*Entry)) Entry {
+		e := entry("WIN-SYS-003", "2026-10-15", "2027-01-31")
+		fn(&e)
+		return e
+	}
+	for what, e := range map[string]Entry{
+		"":                                     set(func(e *Entry) { e.Reason, e.Owner = strings.Repeat("ñ", MaxReason), strings.Repeat("ñ", MaxOwner) }),
+		"el motivo es demasiado largo":         set(func(e *Entry) { e.Reason = strings.Repeat(" ", 60_000) + "un motivo de verdad" }),
+		"responsable es demasiado largo":       set(func(e *Entry) { e.Owner = strings.Repeat("a", MaxOwner+1) }),
+		"la caducidad 2026-10-14 ya ha pasado": set(func(e *Entry) { e.Created, e.Expires = "2026-10-01", "2026-10-14" }),
+		"el motivo debe explicar":              set(func(e *Entry) { e.Reason = "sí" }),
+	} {
+		if err := e.ValidateNew(now); what == "" && err != nil || what != "" && (err == nil || !strings.Contains(err.Error(), what)) {
+			t.Errorf("%q: %v", what, err)
+		}
+		// Las que ya están en el fichero con un motivo largo siguen valiendo.
+		if err := e.ValidateAt(now); strings.Contains(what, "largo") && err != nil {
+			t.Errorf("%q, ya guardada: %v", what, err)
+		}
+	}
+}
+
 func TestExpiry(t *testing.T) {
 	e := entry("WIN-SYS-003", "2026-10-15", "2026-10-31")
 	if e.Expired(day("2026-10-31").Add(23 * time.Hour)) {
@@ -94,11 +118,34 @@ func TestUpsertRemove(t *testing.T) {
 	if len(f.Exceptions) != 2 {
 		t.Fatalf("quiero 2 excepciones, hay %d", len(f.Exceptions))
 	}
-	if n := f.Remove("win-sys-003", "pc-01"); n != 1 || len(f.Exceptions) != 1 {
-		t.Errorf("eliminar la de PC-01: %d, quedan %d", n, len(f.Exceptions))
+	f.Upsert(entry("WIN-SYS-003", "2026-10-15", "2027-02-28", "PC-02", "PC-03"))
+	f.Upsert(entry("WIN-NET-006", "2026-10-15", "2027-02-28"))
+	if got := len(f.ForRule("win-sys-003")); got != 3 {
+		t.Errorf("de la regla: %d, quiero 3", got)
 	}
-	if n := f.Remove("WIN-SYS-003", ""); n != 1 || len(f.Exceptions) != 0 {
-		t.Errorf("eliminar todas: %d, quedan %d", n, len(f.Exceptions))
+	// Cada una se elige por sus equipos exactos: la de dos equipos no sale al
+	// pedir la de uno, ni la que vale para todos.
+	for _, c := range []struct {
+		hosts []string
+		n     int
+	}{{nil, 1}, {[]string{"pc-01"}, 1}, {[]string{"PC-02"}, 0}, {[]string{"PC-03", "pc-02"}, 1}} {
+		if got := f.Exact("win-sys-003", c.hosts); len(got) != c.n {
+			t.Errorf("%v: %+v, quiero %d", c.hosts, got, c.n)
+		}
+	}
+	both := f.Exact("WIN-SYS-003", []string{"PC-02", "PC-03"})
+	if err := f.Remove(both); err != nil || len(f.Exceptions) != 3 || len(f.Exact("WIN-SYS-003", nil)) != 1 || len(f.Exact("WIN-SYS-003", []string{"PC-01"})) != 1 {
+		t.Errorf("quitar la de dos equipos: %v, quedan %+v", err, f.Exceptions)
+	}
+	// Si alguien la ha cambiado mientras tanto, no se quita nada.
+	all := f.ForRule("WIN-SYS-003")
+	renewed := entry("WIN-SYS-003", "2026-10-20", "2027-03-31", "PC-01")
+	f.Upsert(renewed)
+	if err := f.Remove(all); err == nil || len(f.Exceptions) != 3 {
+		t.Errorf("excepción renovada: %v, quedan %d", err, len(f.Exceptions))
+	}
+	if err := f.Remove(f.ForRule("WIN-SYS-003")); err != nil || len(f.Exceptions) != 1 || f.Exceptions[0].Rule != "WIN-NET-006" {
+		t.Errorf("quitar todas las de la regla: %v, quedan %+v", err, f.Exceptions)
 	}
 }
 

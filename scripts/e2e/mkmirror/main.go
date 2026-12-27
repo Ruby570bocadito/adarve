@@ -2,19 +2,21 @@
 // y "adarve update" de punta a punta (scripts/e2e, job «Instaladores de punta
 // a punta» del CI).
 //
-// Genera una clave de firma de prueba y compila Adarve para este sistema con
-// esa clave en lugar de la real (go build -overlay: el fichero del
-// repositorio no se toca). Deja en -out:
+// Genera dos claves de firma de prueba, como a mitad de un cambio de clave, y
+// compila Adarve para este sistema con ellas en lugar de la real (go build
+// -overlay: el fichero del repositorio no se toca). Firma con la segunda. Deja
+// en -out:
 //
 //	mirror/latest/download/version.txt          → v9.9.9
 //	mirror/download/v9.9.8/…                     → release firmada
 //	mirror/download/v9.9.9/…                     → release firmada (la última)
 //	mirror/download/v9.9.7/…                     → checksums.txt manipulado tras firmar
 //	mirror/download/v9.9.6/…                     → sin checksums.txt.sig
+//	mirror/download/v9.9.5/…                     → los ficheros de v9.9.8, bien firmados
 //	local/…                                      → v9.9.8 para --local / -Local
-//	install.sh, install.ps1                      → con la clave pública de prueba
+//	install.sh, install.ps1                      → con las claves públicas de prueba
 //
-// La clave privada de prueba no se guarda: solo sirve para esta ejecución.
+// Las claves privadas de prueba no se guardan: solo sirven para esta ejecución.
 package main
 
 import (
@@ -37,6 +39,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
@@ -56,13 +59,21 @@ func main() {
 	check(err)
 	check(os.MkdirAll(dir, 0o755))
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	check(err)
-	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	check(err)
-	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	var key *ecdsa.PrivateKey // la última: con la que se firma
+	var pubPEM []byte
+	var points []string // para install.ps1: X e Y en base64
+	for range 2 {
+		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		check(err)
+		der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+		check(err)
+		pubPEM = append(pubPEM, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})...)
+		pt, err := key.PublicKey.Bytes()
+		check(err)
+		points = append(points, "'"+base64.StdEncoding.EncodeToString(pt[1:])+"'")
+	}
 
-	// El binario confía en la clave de prueba.
+	// El binario confía en las claves de prueba.
 	pubFile := filepath.Join(dir, "release-signing.pub")
 	check(os.WriteFile(pubFile, pubPEM, 0o644))
 	overlay := filepath.Join(dir, "overlay.json")
@@ -73,18 +84,13 @@ func main() {
 	check(os.WriteFile(overlay, ov, 0o644))
 
 	// Los instaladores, también.
-	realPEM, err := os.ReadFile(filepath.Join(root, "internal", "selfupdate", "release-signing.pub"))
-	check(err)
 	sh, err := os.ReadFile(filepath.Join(root, "scripts", "install.sh"))
 	check(err)
-	sh = replaceOnce(sh, bytes.TrimSpace(realPEM), bytes.TrimSpace(pubPEM), "install.sh")
+	sh = replaceOnce(sh, `(?s)-----BEGIN PUBLIC KEY-----.*-----END PUBLIC KEY-----\n`, string(pubPEM), "install.sh")
 	check(os.WriteFile(filepath.Join(dir, "install.sh"), sh, 0o755)) // #nosec G703 -- herramienta de prueba: la carpeta la da -out
 	ps, err := os.ReadFile(filepath.Join(root, "scripts", "install.ps1"))
 	check(err)
-	realX, realY := coords(realPEM)
-	testX, testY := coords(pubPEM)
-	ps = replaceOnce(ps, realX, testX, "install.ps1 (X)")
-	ps = replaceOnce(ps, realY, testY, "install.ps1 (Y)")
+	ps = replaceOnce(ps, `(?s)\$ReleaseKeys = @\(.*?\)`, "$ReleaseKeys = @("+strings.Join(points, ", ")+")", "install.ps1")
 	check(os.WriteFile(filepath.Join(dir, "install.ps1"), ps, 0o644)) // #nosec G703 -- herramienta de prueba: la carpeta la da -out
 
 	asset := fmt.Sprintf("adarve_%s_%s", runtime.GOOS, runtime.GOARCH)
@@ -122,6 +128,9 @@ func main() {
 	release("v9.9.9", true, false)
 	release("v9.9.7", true, true)
 	release("v9.9.6", false, false)
+	// Lo que serviría un espejo malicioso: una versión legítima y antigua con
+	// la etiqueta de otra.
+	check(os.CopyFS(filepath.Join(mirror, "download", "v9.9.5"), os.DirFS(filepath.Join(mirror, "download", "v9.9.8"))))
 	check(os.MkdirAll(filepath.Join(mirror, "latest", "download"), 0o755))
 	check(os.WriteFile(filepath.Join(mirror, "latest", "download", "version.txt"), []byte("v9.9.9\n"), 0o644))
 
@@ -175,25 +184,13 @@ func pack(bin, name string, isZip bool) []byte {
 	return buf.Bytes()
 }
 
-// coords devuelve X e Y de una clave pública P-256 en base64, como las
-// lleva install.ps1.
-func coords(pemBytes []byte) ([]byte, []byte) {
-	b, _ := pem.Decode(pemBytes)
-	if b == nil {
-		log.Fatal("clave pública no válida")
+// replaceOnce cambia las claves públicas reales, que casan con pattern.
+func replaceOnce(s []byte, pattern, new, what string) []byte {
+	re := regexp.MustCompile(pattern)
+	if len(re.FindAll(s, -1)) != 1 {
+		log.Fatalf("%s: las claves públicas reales no aparecen exactamente una vez", what)
 	}
-	k, err := x509.ParsePKIXPublicKey(b.Bytes)
-	check(err)
-	pt, err := k.(*ecdsa.PublicKey).Bytes()
-	check(err)
-	return []byte(base64.StdEncoding.EncodeToString(pt[1:33])), []byte(base64.StdEncoding.EncodeToString(pt[33:]))
-}
-
-func replaceOnce(s, old, new []byte, what string) []byte {
-	if bytes.Count(s, old) != 1 {
-		log.Fatalf("%s: la clave pública real no aparece exactamente una vez", what)
-	}
-	return bytes.Replace(s, old, new, 1)
+	return re.ReplaceAllLiteral(s, []byte(new))
 }
 
 func check(err error) {

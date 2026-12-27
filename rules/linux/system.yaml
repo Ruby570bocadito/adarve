@@ -22,12 +22,12 @@ remediation:
     # Ubuntu: systemctl enable --now apparmor
   breaking_risk: medium
   reboot_required: true
-impact: Revisa las denegaciones en modo permisivo antes de aplicar (Adarve observe en la fase 3).
+impact: Revisa las denegaciones en modo permisivo antes de aplicar.
 ---
 id: LNX-FW-001
-title: Firewall de host activo
-description: Debe haber un firewall de host activo (ufw, firewalld o nftables).
-rationale: Limita los servicios accesibles desde la red aunque un servicio se exponga por error.
+title: Firewall de host con la entrada denegada por defecto
+description: El firewall del kernel (el que cargan ufw, firewalld o nftables) debe descartar lo que ninguna regla permite, en IPv4 y en IPv6.
+rationale: Limita los servicios accesibles desde la red aunque un servicio se exponga por error. Un firewall activo que acepta por defecto, o que solo filtra IPv4, no lo consigue.
 category: Firewall
 severity: high
 platforms: [linux]
@@ -36,13 +36,9 @@ references:
   nist: [SC-7]
   mitre_mitigations: [M1037]
   mitre_techniques: [T1021, T1046]
-check:
-  any:
-    - {label: ufw, probe: file_kv, path: /etc/ufw/ufw.conf, key: ENABLED, separator: "=", op: eq, expected: "yes"}
-    - {label: firewalld, probe: systemd, unit: firewalld.service, field: active, op: eq, expected: active}
-    - {label: nftables, probe: systemd, unit: nftables.service, field: active, op: eq, expected: active}
+check: {probe: firewall, op: eq, expected: drop}
 remediation:
-  summary: Activar ufw (Ubuntu) o firewalld (RHEL) con entrada denegada por defecto.
+  summary: Activar ufw (Debian, Ubuntu) o firewalld (RHEL, Fedora) con la entrada denegada por defecto.
   commands: |
     # Ubuntu: ufw allow OpenSSH && ufw default deny incoming && ufw --force enable
     # RHEL:   systemctl enable --now firewalld
@@ -86,7 +82,7 @@ check:
   all:
     - label: no volátil
       probe: file_kv
-      path: [/usr/lib/systemd/journald.conf.d/*.conf, /etc/systemd/journald.conf, /etc/systemd/journald.conf.d/*.conf]
+      path: [/etc/systemd/journald.conf, /usr/lib/systemd/journald.conf.d/*.conf, /etc/systemd/journald.conf.d/*.conf]
       key: Storage
       separator: "="
       op: not_in
@@ -95,7 +91,7 @@ check:
     - any:
         - label: Storage=persistent
           probe: file_kv
-          path: [/usr/lib/systemd/journald.conf.d/*.conf, /etc/systemd/journald.conf, /etc/systemd/journald.conf.d/*.conf]
+          path: [/etc/systemd/journald.conf, /usr/lib/systemd/journald.conf.d/*.conf, /etc/systemd/journald.conf.d/*.conf]
           key: Storage
           separator: "="
           op: eq
@@ -111,7 +107,10 @@ remediation:
 ---
 id: LNX-UPD-001
 title: Actualizaciones de seguridad automáticas (Debian/Ubuntu)
-description: unattended-upgrades debe estar instalado y activado.
+description: >-
+  unattended-upgrades debe estar instalado y activado. Se mira el valor final de la configuración de APT
+  (APT::Periodic::Unattended-Upgrade y APT::Periodic::Enable) y que el temporizador apt-daily-upgrade.timer
+  esté habilitado.
 rationale: La mayoría de compromisos explotan vulnerabilidades con parche disponible.
 category: Actualizaciones
 severity: medium
@@ -123,17 +122,23 @@ references:
 check:
   all:
     - {label: instalado, probe: package, name: unattended-upgrades, op: exists}
-    - {label: activado, probe: file_regex, path: /etc/apt/apt.conf.d/*, pattern: '^\s*APT::Periodic::Unattended-Upgrade\s+"1"', op: gte, expected: 1}
+    - {label: activado, probe: apt_config, key: "APT::Periodic::Unattended-Upgrade", op: ne, expected: "0"}
+    - {label: tareas periódicas de APT, probe: apt_config, key: "APT::Periodic::Enable", op: ne, expected: "0", on_missing: pass}
+    - {label: temporizador, probe: systemd, unit: apt-daily-upgrade.timer, field: enabled, op: eq, expected: enabled}
 remediation:
   summary: Instalar y activar unattended-upgrades.
   commands: |
     apt-get install -y unattended-upgrades
     dpkg-reconfigure -f noninteractive unattended-upgrades
+    systemctl enable --now apt-daily-upgrade.timer
   breaking_risk: low
 ---
 id: LNX-UPD-002
 title: Actualizaciones de seguridad automáticas (RHEL)
-description: El temporizador de dnf-automatic debe estar habilitado.
+description: >-
+  Un temporizador debe instalar las actualizaciones sin que nadie intervenga. dnf-automatic-install.timer lo hace siempre;
+  dnf-automatic.timer y, con dnf 5 (Fedora 41 o posterior), dnf5-automatic.timer solo las instalan si
+  /etc/dnf/automatic.conf tiene apply_updates = yes, que no es el valor por defecto.
 rationale: La mayoría de compromisos explotan vulnerabilidades con parche disponible.
 category: Actualizaciones
 severity: medium
@@ -144,13 +149,19 @@ references:
   mitre_mitigations: [M1051]
 check:
   any:
-    - {label: dnf-automatic.timer, probe: systemd, unit: dnf-automatic.timer, field: enabled, op: eq, expected: enabled}
     - {label: dnf-automatic-install.timer, probe: systemd, unit: dnf-automatic-install.timer, field: enabled, op: eq, expected: enabled}
+    - all:
+        - any:
+            - {label: dnf-automatic.timer, probe: systemd, unit: dnf-automatic.timer, field: enabled, op: eq, expected: enabled}
+            - {label: dnf5-automatic.timer, probe: systemd, unit: dnf5-automatic.timer, field: enabled, op: eq, expected: enabled}
+        - {label: apply_updates, probe: file_kv, path: [/usr/share/dnf5/dnf5-plugins/automatic.conf, /etc/dnf/automatic.conf], key: apply_updates, separator: "=", op: regex, expected: '(?i)^(yes|true|on|1)$'}
 remediation:
-  summary: Instalar dnf-automatic con upgrade_type = security y habilitar el temporizador.
+  summary: Instalar dnf-automatic (dnf5-plugin-automatic en Fedora 41 o posterior) y habilitar el temporizador que instala. Con upgrade_type = security, solo las de seguridad.
   commands: |
-    dnf install -y dnf-automatic
-    systemctl enable --now dnf-automatic-install.timer
+    # RHEL y derivados
+    dnf install -y dnf-automatic && systemctl enable --now dnf-automatic-install.timer
+    # Fedora 41 o posterior: antes, apply_updates = yes en [commands] de /etc/dnf/automatic.conf
+    dnf install -y dnf5-plugin-automatic && systemctl enable --now dnf5-automatic.timer
   breaking_risk: low
 ---
 id: LNX-SYS-001
@@ -166,8 +177,8 @@ references:
   mitre_techniques: [T1082]
 check:
   all:
-    - {label: /etc/issue, probe: file_regex, path: /etc/issue, pattern: '(?i)(\\[mrsv]|ubuntu|debian|red hat|centos|rocky|almalinux|fedora|suse)', op: eq, expected: 0, on_missing: pass}
-    - {label: /etc/issue.net, probe: file_regex, path: /etc/issue.net, pattern: '(?i)(\\[mrsv]|ubuntu|debian|red hat|centos|rocky|almalinux|fedora|suse)', op: eq, expected: 0, on_missing: pass}
+    - {label: /etc/issue, probe: file_regex, path: /etc/issue, pattern: '(?i)(\\[mrsv]|ubuntu|debian|red hat|centos|rocky|almalinux|fedora|\b(open)?suse\b)', op: eq, expected: 0, on_missing: pass}
+    - {label: /etc/issue.net, probe: file_regex, path: /etc/issue.net, pattern: '(?i)(\\[mrsv]|ubuntu|debian|red hat|centos|rocky|almalinux|fedora|\b(open)?suse\b)', op: eq, expected: 0, on_missing: pass}
 remediation:
   summary: Sustituir los avisos por un texto legal sin datos del sistema.
   commands: |

@@ -41,7 +41,8 @@ func TestSystemdTimer(t *testing.T) {
 	}
 	svc, _ := os.ReadFile(u.path(servicePath))
 	timer, _ := os.ReadFile(u.path(timerPath))
-	if !strings.Contains(string(svc), `ExecStart="/opt/mis herramientas/adarve" schedule run`) || !strings.Contains(string(svc), "SuccessExitStatus=3") {
+	if !strings.Contains(string(svc), `ExecStart="/opt/mis herramientas/adarve" schedule run`) || !strings.Contains(string(svc), "SuccessExitStatus=3") ||
+		!strings.Contains(string(svc), "\nWants=network-online.target\n") {
 		t.Errorf("servicio:\n%s", svc)
 	}
 	if !strings.Contains(string(timer), "OnCalendar=*-*-* 09:30:00") || !strings.Contains(string(timer), "Persistent=true") {

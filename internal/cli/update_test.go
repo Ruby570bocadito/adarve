@@ -22,6 +22,9 @@ func TestPlanUpdate(t *testing.T) {
 		// Compilación de desarrollo: no se compara.
 		{"dev", "v0.3.2", false, false, false, "desarrollo"},
 		{"dev", "v0.3.2", false, true, true, "desarrollo"},
+		{"v0.4.3-57-g021bf5c", "v0.4.3", false, false, false, "desarrollo"},
+		{"v1.0.0-rc.1", "v1.0.0-rc.2", true, false, true, "nueva"},
+		{"v1.0.0-rc.2", "v1.0.0-rc.1", true, false, true, "anterior"},
 	}
 	for _, c := range cases {
 		install, msg := planUpdate(c.current, c.target, c.explicit, c.force)
@@ -35,13 +38,12 @@ func TestHardenCmdLine(t *testing.T) {
 	old := gf.rulesDir
 	defer func() { gf.rulesDir = old }()
 	gf.rulesDir = []string{"/opt/mis reglas"}
-	got := hardenCmdLine(hardenFlags{wave: 2, forceLocal: true, includeRemote: true}, true)
-	for _, want := range []string{"--wave 2", "--include-remote", "--force-local", "--rules-dir ", "mis reglas", "--apply"} {
+	got := hardenCmdLine(hardenFlags{wave: 2, forceLocal: true, includeRemote: true, profile: "mi perfil",
+		ids: []string{"LNX-SSH-001", "LNX-SSH-002"}, category: []string{"Auditoría y registro", "Red"}}, true)
+	for _, want := range []string{"--wave 2", "--include-remote", "--force-local", `--rules-dir "/opt/mis reglas"`, "--apply",
+		`-p "mi perfil"`, "--rule LNX-SSH-001,LNX-SSH-002", `--category "Auditoría y registro,Red"`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("falta %q en %q", want, got)
 		}
-	}
-	if quoteArg("simple") != "simple" || quoteArg("con espacio") == "con espacio" {
-		t.Error("quoteArg")
 	}
 }

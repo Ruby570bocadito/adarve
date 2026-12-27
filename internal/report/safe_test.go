@@ -28,6 +28,13 @@ func TestSafeWriterStripsEscapes(t *testing.T) {
 	if c := Clean("a\tb\nc\x1b[1md"); c != "a b c[1md" {
 		t.Errorf("Clean = %q", c)
 	}
+	// Un byte suelto que algunas terminales leen como secuencia de escape, y el
+	// carácter que hace que un .exe parezca un .pdf.
+	for in, want := range map[string]string{"nc\x9b2J": "nc?2J", "factura\u202efdp.exe": "factura?fdp.exe", "a\u2028b\u2066c": "a?b?c", "peña — ✗ 日本": "peña — ✗ 日本"} {
+		if c := Clean(in); c != want {
+			t.Errorf("Clean(%q) = %q, quiero %q", in, c, want)
+		}
+	}
 }
 
 func TestCheckOutputAndWriteFile(t *testing.T) {

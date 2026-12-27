@@ -19,10 +19,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -40,8 +42,14 @@ const DateLayout = "2006-01-02"
 // MaxDuration es la vigencia máxima de una excepción.
 const MaxDuration = 366 * 24 * time.Hour
 
-// MinReason es la longitud mínima del motivo.
-const MinReason = 10
+// MinReason es la longitud mínima del motivo. MaxReason y MaxOwner son las
+// máximas al crear una excepción: la terminal enseña los dos textos junto al
+// código que la autoriza, y uno sin fin lo sacaría de la pantalla.
+const (
+	MinReason = 10
+	MaxReason = 500
+	MaxOwner  = 100
+)
 
 // Entry es una excepción.
 type Entry struct {
@@ -134,6 +142,22 @@ func (e Entry) ValidateAt(now time.Time) error {
 	}
 	if expires.Sub(today) > MaxDuration {
 		return fmt.Errorf("%s: la vigencia máxima es de un año desde hoy (caduca %s)", e.Rule, e.Expires)
+	}
+	return nil
+}
+
+// ValidateNew es ValidateAt para una que se va a crear: ni caducada ni con
+// textos demasiado largos.
+func (e Entry) ValidateNew(now time.Time) error {
+	switch err := e.ValidateAt(now); {
+	case err != nil:
+		return err
+	case e.Expired(now):
+		return fmt.Errorf("la caducidad %s ya ha pasado", e.Expires)
+	case utf8.RuneCountInString(e.Reason) > MaxReason:
+		return fmt.Errorf("el motivo es demasiado largo: caben %d caracteres", MaxReason)
+	case utf8.RuneCountInString(e.Owner) > MaxOwner:
+		return fmt.Errorf("el nombre del responsable es demasiado largo: caben %d caracteres", MaxOwner)
 	}
 	return nil
 }
@@ -260,20 +284,47 @@ func (f *File) Upsert(e Entry) (replaced bool) {
 	return false
 }
 
-// Remove elimina las excepciones de una regla (todas, o solo las del
-// equipo indicado). Devuelve cuántas se han eliminado.
-func (f *File) Remove(ruleID, host string) int {
-	n := 0
-	out := f.Exceptions[:0]
+// ForRule devuelve todas las excepciones de una regla.
+func (f *File) ForRule(ruleID string) []Entry {
+	var out []Entry
 	for _, x := range f.Exceptions {
-		if strings.EqualFold(x.Rule, ruleID) && (host == "" || sameHosts(x.Hosts, []string{host})) {
-			n++
-			continue
+		if strings.EqualFold(x.Rule, ruleID) {
+			out = append(out, x)
 		}
-		out = append(out, x)
 	}
-	f.Exceptions = out
-	return n
+	return out
+}
+
+// Exact devuelve la excepción de una regla que vale para esos equipos, ni uno
+// más ni uno menos. Sin equipos, la que vale para todos. Puede haber varias
+// iguales si se ha editado el fichero a mano.
+func (f *File) Exact(ruleID string, hosts []string) []Entry {
+	var out []Entry
+	for _, x := range f.ForRule(ruleID) {
+		if sameHosts(x.Hosts, hosts) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// Remove quita esas excepciones. Si alguna ya no está tal cual, no quita
+// ninguna: la ha cambiado otro y lo que se enseñó ya no es lo que hay.
+func (f *File) Remove(entries []Entry) error {
+	left := slices.Clone(f.Exceptions)
+	for _, e := range entries {
+		i := slices.IndexFunc(left, e.same)
+		if i < 0 {
+			return fmt.Errorf("la excepción de %s ha cambiado mientras tanto: vuelve a mirarla", e.Rule)
+		}
+		left = slices.Delete(left, i, i+1)
+	}
+	f.Exceptions = left
+	return nil
+}
+
+func (e Entry) same(x Entry) bool {
+	return e.Rule == x.Rule && e.Reason == x.Reason && e.Owner == x.Owner && e.Created == x.Created && e.Expires == x.Expires && sameHosts(e.Hosts, x.Hosts)
 }
 
 func sameHosts(a, b []string) bool {

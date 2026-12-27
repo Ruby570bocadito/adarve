@@ -39,6 +39,31 @@ func TestDisplayName(t *testing.T) {
 	}
 }
 
+func TestWindowsFeatureTags(t *testing.T) {
+	const guard = "windows-credential-guard"
+	b2022 := []string{"windows-build-17763", "windows-build-18362"}
+	b25H2 := append(b2022[:2:2], "windows-build-22621", "windows-build-26100")
+	for _, c := range []struct {
+		build         int
+		role, edition string
+		want          []string
+	}{
+		{26200, "workstation", "Professional", b25H2},
+		{26200, "workstation", "ProfessionalEducation", b25H2},
+		{26200, "workstation", "Core", b25H2},
+		{26200, "workstation", "Enterprise", append(b25H2[:4:4], guard)},
+		{26200, "workstation", "EducationN", append(b25H2[:4:4], guard)},
+		{26200, "workstation", "IoTEnterpriseS", append(b25H2[:4:4], guard)},
+		{20348, "server", "ServerStandard", append(b2022[:2:2], guard)},
+		{20348, "dc", "ServerDatacenter", append(b2022[:2:2], guard)},
+		{14393, "server", "ServerStandard", []string{guard}},
+	} {
+		if got := windowsFeatureTags(c.build, c.role, c.edition); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%d %s %s: %v, quiero %v", c.build, c.role, c.edition, got, c.want)
+		}
+	}
+}
+
 func TestSudoImpl(t *testing.T) {
 	for _, c := range []struct{ path, version, want string }{
 		{"/usr/bin/sudo", "Sudo version 1.9.15p5", TagSudoClassic},

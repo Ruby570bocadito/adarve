@@ -1,0 +1,55 @@
+/* Los valores de los que sale todo lo demás.
+   La página es un paisaje: arriba el cielo y, bajo el horizonte, el mar, que es
+   donde se trabaja. De noche y de día, el mar es más oscuro que el cielo. */
+@font-face { font-family: Geologica; src: url("/assets/designs/almenara/fonts/geologica.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; src: url("/assets/fonts/ibm-plex-mono-400.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; src: url("/assets/fonts/ibm-plex-mono-500.woff2") format("woff2"); font-weight: 500; font-display: swap; }
+
+:root {
+  --font: Geologica, system-ui, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
+  --radius: 6px;
+  --rail: 56px;
+  /* Muelles: salidas cortas con un punto de rebote. */
+  --spring: linear(0, .042, .152, .302, .467, .627, .768, .882, .967, 1.024, 1.057, 1.07, 1.069, 1.058, 1.043, 1.028, 1.015, 1.005, .998, .994, .993, .994, .996, .998, 1);
+  --settle: linear(0, .06, .2, .374, .546, .695, .813, .899, .956, .989, 1.005, 1.011, 1.01, 1.007, 1.004, 1.001, 1);
+}
+
+/* Noche. */
+:root, :root[data-theme="dark"] {
+  color-scheme: dark;
+  --sky: #181715;
+  --sea: #100f0e;
+  --raised: #211f1d;   /* lo que se pone encima: diálogos, campos */
+  --line: #2c2a27;
+  --edge: #6f6a64;     /* contorno de lo que se puede tocar */
+  --ink: #eceae7;
+  --ink-2: #b9b5af;
+  --ink-3: #98938c;
+  --fire: #ff7a33;     /* algo falla, y nada más */
+  --flame-in: #ffc06a; /* el corazón de una llama pequeña */
+  --cold: #8fc7d6;     /* lo elegido y lo que se puede pulsar */
+  --button: #eceae7; --on-button: #181715;
+  --shade: rgb(8 7 6 / .62); /* detrás de un diálogo */
+  --text: 340; --semi: 500; --bold: 600; /* sobre negro la letra engorda */
+}
+
+/* Día. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --sky: #eceff0;
+  --sea: #e0e5e7;
+  --raised: #ffffff;
+  --line: #c8d0d2;
+  --edge: #6d7678;
+  --ink: #15191a;
+  --ink-2: #394143;
+  --ink-3: #4f585a;
+  --fire: #b02f00;
+  --flame-in: #ff9a4a;
+  --cold: #095f78;
+  --button: #1b2021; --on-button: #ffffff;
+  --shade: rgb(30 36 38 / .45);
+  --text: 400; --semi: 520; --bold: 620;
+}

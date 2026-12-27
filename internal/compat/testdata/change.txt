@@ -1,6 +1,6 @@
 # adarve.change/v1 · remediate.Manifest · json
 # manifiesto de un cambio de hardening (rollback)
-# Generado por internal/compat (go test ./internal/compat -update). Ver docs/16-formatos-y-compatibilidad.md.
+# Generado por internal/compat (go test ./internal/compat -update). Ver docs/formatos.md.
 confirmed: booleano (opcional)
 created_at: fecha RFC 3339
 deadman_deadline: fecha RFC 3339 (opcional)
@@ -29,6 +29,7 @@ rules[].rule_id: texto
 rules[].title: texto
 rules[]: objeto
 schema: texto
+source: texto (opcional)
 status: texto
 tool_version: texto
 updated_at: fecha RFC 3339

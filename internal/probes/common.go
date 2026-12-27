@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -58,18 +60,27 @@ func PSEnviron(extra ...string) []string {
 	return append(env, extra...)
 }
 
+// cmdTimeout es lo que puede tardar un comando del sistema.
+const cmdTimeout = 60 * time.Second
+
 // runCmdEnv es runCmd con variables de entorno adicionales: así llegan los
 // datos a un script sin formar parte de él.
 func runCmdEnv(ctx context.Context, env []string, name string, args ...string) (cmdResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, cmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	Isolate(cmd)
 	cmd.Env = append(PSEnviron("LC_ALL=C", "LANG=C"), env...)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	err := cmd.Run()
 	res := cmdResult{Stdout: out.String(), Stderr: errb.String()}
+	// Al vencer el plazo el proceso muere con un código cualquiera y sin
+	// salida: se dice que fue el plazo, no que el comando fallara.
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return res, fmt.Errorf("%s no respondió en %d s", filepath.Base(name), int(cmdTimeout/time.Second))
+	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		res.ExitCode = exitErr.ExitCode()
@@ -167,15 +178,27 @@ func decodeUTF16(b []byte, bigEndian bool) string {
 }
 
 // expandPaths expande globs y devuelve los ficheros existentes en orden.
+//
+// Las carpetas seguidas que se llaman igual (/usr/lib/systemd/journald.conf.d
+// y /etc/systemd/journald.conf.d) se leen como las lee systemd: todos sus
+// ficheros por orden de nombre, esté donde esté cada uno, y de dos que se
+// llaman igual solo el de la última carpeta.
 func expandPaths(patterns []string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, pat := range patterns {
-		matches, err := filepath.Glob(pat)
-		if err != nil || len(matches) == 0 {
-			matches = []string{pat}
+	for i := 0; i < len(patterns); i++ {
+		matches := globPaths(patterns[i])
+		for i+1 < len(patterns) && sameDropIns(patterns[i], patterns[i+1]) {
+			i++
+			byName := map[string]string{}
+			for _, m := range append(matches, globPaths(patterns[i])...) {
+				byName[filepath.Base(m)] = m
+			}
+			matches = nil
+			for _, name := range slices.Sorted(maps.Keys(byName)) {
+				matches = append(matches, byName[name])
+			}
 		}
-		sort.Strings(matches)
 		for _, m := range matches {
 			if st, err := os.Stat(m); err == nil && st.Mode().IsRegular() && !seen[m] {
 				seen[m] = true
@@ -186,12 +209,30 @@ func expandPaths(patterns []string) []string {
 	return out
 }
 
+func globPaths(pattern string) []string {
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) == 0 {
+		return []string{pattern}
+	}
+	sort.Strings(matches)
+	return matches
+}
+
+func sameDropIns(a, b string) bool {
+	return strings.Contains(a, "*") && filepath.Base(a) == filepath.Base(b) &&
+		filepath.Base(filepath.Dir(a)) == filepath.Base(filepath.Dir(b))
+}
+
 func isComment(line string) bool {
 	t := strings.TrimSpace(line)
 	return strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";")
 }
 
 // --- file_content: contenido completo de un fichero pequeño (/sys, /proc) ---
+
+// fromHost indica si un fichero no es de este equipo sino del que lo aloja
+// (linux.go: /sys dentro de un contenedor).
+var fromHost = func(string) bool { return false }
 
 type fileContentProbe struct{}
 
@@ -203,6 +244,9 @@ func (fileContentProbe) Collect(_ context.Context, p Params) (Observation, error
 		return Observation{}, err
 	}
 	path := p.String("path")
+	if fromHost(path) {
+		return Observation{}, NotApplicable("el kernel lo configura el host, no el contenedor")
+	}
 	b, err := readFileLimited(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Observation{Found: false, Source: path}, nil
@@ -237,7 +281,7 @@ func (fileRegexProbe) Collect(_ context.Context, p Params) (Observation, error) 
 		return Observation{Found: false, Source: src}, nil
 	}
 	count := 0
-	var matches []string
+	var matches []string // las 200 primeras; si hay más, se dice
 	for _, f := range files {
 		b, err := readFileLimited(f)
 		if err != nil {
@@ -254,11 +298,14 @@ func (fileRegexProbe) Collect(_ context.Context, p Params) (Observation, error) 
 			}
 			if re.MatchString(line) {
 				count++
-				if len(matches) < 10 {
+				if len(matches) < 200 {
 					matches = append(matches, fmt.Sprintf("%s:%d: %s", f, n, truncate(strings.TrimSpace(line), 160)))
 				}
 			}
 		}
+	}
+	if more := count - len(matches); more > 0 {
+		matches = append(matches, fmt.Sprintf("… y %d líneas más", more))
 	}
 	return Observation{Found: true, Source: src, Fields: map[string]any{
 		"count":   count,

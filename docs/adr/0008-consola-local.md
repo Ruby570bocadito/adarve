@@ -1,6 +1,8 @@
 # ADR-0008 · Consola local en 127.0.0.1, con token y de solo lectura
 
-**Estado:** aceptada · **Fecha:** 2026-10
+**Estado:** aceptada, sustituida en parte · **Fecha:** 2026-10
+
+> **Qué ha cambiado (2026-12).** La consola ya puede cambiar el equipo si la terminal lo autoriza: el punto 5 lo sustituye el [ADR-0012](0012-cambios-desde-la-consola.md). La página está hecha de módulos: el punto 6 lo sustituye el [ADR-0013](0013-consola-sin-compilacion.md). Y la sesión del punto 2 es más estricta: el navegador se abre con un código de un solo uso, que caduca a los dos minutos y la página cambia por el token. Lo guarda en `localStorage`, que es solo de esa dirección y ese puerto; no hay cookies, porque el navegador se las daría a cualquier programa que escuche en 127.0.0.1. Los enlaces a los informes llevan una clave propia de cada ronda, no el token. La dirección con el token, que solo sale en la terminal, queda para abrirla a mano (un túnel SSH) y para scripts, que lo mandan en la cabecera `X-Adarve-Token`.
 
 ## Contexto
 El informe HTML ([ADR-0006](0006-informe-html-autocontenido.md)) es una foto de un escaneo. Para trabajar con un equipo hace falta más: ver cómo evoluciona la postura, comparar escaneos, revisar el plan de hardening por olas y las excepciones, y volver a escanear sin salir del navegador. La consola de flota llegará en la fase 3; mientras tanto, se quiere algo útil en modo standalone.

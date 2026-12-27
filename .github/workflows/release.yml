@@ -21,6 +21,20 @@ jobs:
           go-version-file: go.mod
       - name: version.txt para los instaladores
         run: mkdir -p .release && echo "${GITHUB_REF_NAME}" > .release/version.txt
+      # Notas escritas a mano (docs/releases/vX.Y.Z.md) en vez de la lista de
+      # commits. Una versión candidata (vX.Y.Z-rc.N) usa las de su versión.
+      - name: Notas de la release
+        run: |
+          notes="docs/releases/${GITHUB_REF_NAME%%-*}.md"
+          if [ -f "$notes" ]; then
+            {
+              case "$GITHUB_REF_NAME" in
+                *-*) printf '> **Versión candidata** de la %s, para probarla antes de publicarla: no es la que instalan el instalador ni `adarve update`.\n\n' "${GITHUB_REF_NAME%%-*}" ;;
+              esac
+              cat "$notes"
+            } > .release/notes.md
+            echo "NOTES=--release-notes=.release/notes.md" >> "$GITHUB_ENV"
+          fi
       - name: Instalar Syft (SBOM)
         uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
       # La clave privada solo existe en el secreto ADARVE_SIGNING_KEY y en un
@@ -33,19 +47,22 @@ jobs:
           umask 077
           printf '%s\n' "$KEY" > "$RUNNER_TEMP/signing.key"
           echo "ADARVE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing.key" >> "$GITHUB_ENV"
-          # Debe ser la pareja de la clave pública que llevan el binario y los
-          # instaladores: si no, ningún cliente aceptaría la release.
-          openssl ec -in "$RUNNER_TEMP/signing.key" -pubout 2>/dev/null | diff - internal/selfupdate/release-signing.pub \
-            || { echo "::error::ADARVE_SIGNING_KEY no corresponde a internal/selfupdate/release-signing.pub"; exit 1; }
+          # Su pareja debe ser una de las claves públicas que llevan el binario
+          # y los instaladores: si no, ningún cliente aceptaría la release.
+          openssl ec -in "$RUNNER_TEMP/signing.key" -pubout -out "$RUNNER_TEMP/signing.pub" 2>/dev/null \
+            || { echo "::error::ADARVE_SIGNING_KEY no es una clave privada EC en PEM"; exit 1; }
+          one_per_line() { awk '/BEGIN/ { k = ""; next } /END/ { print k; next } { k = k $0 }' "$1"; }
+          one_per_line internal/selfupdate/release-signing.pub | grep -qxF "$(one_per_line "$RUNNER_TEMP/signing.pub")" \
+            || { echo "::error::ADARVE_SIGNING_KEY no corresponde a ninguna clave de internal/selfupdate/release-signing.pub"; exit 1; }
       - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean
+          args: release --clean ${{ env.NOTES }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Comprobar la firma publicada
-        run: openssl dgst -sha256 -verify internal/selfupdate/release-signing.pub -signature dist/checksums.txt.sig dist/checksums.txt
+        run: openssl dgst -sha256 -verify "$RUNNER_TEMP/signing.pub" -signature dist/checksums.txt.sig dist/checksums.txt
       - name: Borrar la clave de firma
         if: always()
         run: rm -f "$RUNNER_TEMP/signing.key"

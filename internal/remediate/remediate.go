@@ -1,7 +1,7 @@
 // Package remediate aplica los cambios de hardening de forma transaccional:
 // captura el estado previo, aplica, verifica y revierte si algo falla.
 //
-// Principios (ver docs/05-remediacion-segura.md y ADR-0004):
+// Principios (ver docs/remediacion.md y ADR-0004):
 //   - Solo existen acciones TIPADAS (registry.set, sysctl.set...). No hay ni
 //     habrá un tipo "ejecutar comando".
 //   - Los parámetros se validan estrictamente (listas blancas y expresiones
@@ -88,7 +88,7 @@ type Spec struct {
 
 var (
 	reGUID     = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
-	reSysctl   = regexp.MustCompile(`^[a-z0-9_]+(\.[a-zA-Z0-9_-]+)+$`)
+	reSysctl   = regexp.MustCompile(`^(net\.ipv[46]\.conf\.\*\.[a-z0-9_]+|[a-z0-9_]+(\.[a-zA-Z0-9_-]+)+)$`)
 	reWord     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
 	reKVKey    = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 	reModule   = regexp.MustCompile(`^[a-z0-9_-]+$`)
@@ -110,10 +110,16 @@ var SecpolKeys = map[string]bool{
 // DefenderPrefs son las preferencias de Defender que Adarve puede modificar.
 var DefenderPrefs = map[string]bool{
 	"PUAProtection": true, "MAPSReporting": true, "EnableNetworkProtection": true, "SubmitSamplesConsent": true,
+	// Booleanas: Set-MpPreference acepta 1 y 0 como $true y $false.
+	"AllowNetworkProtectionOnWinServer": true, "AllowNetworkProtectionDownLevel": true,
 }
 
 // ASRModes traduce el modo de una regla ASR a su valor numérico.
 var ASRModes = map[string]int{"disabled": 0, "block": 1, "audit": 2, "warn": 6}
+
+// asrModeNames son todos los modos que puede tener una regla ASR. El 5 (en la
+// lista, pero sin configurar) no se puede pedir, pero sí hay que restaurarlo.
+var asrModeNames = map[int]string{0: "desactivada", 1: "bloquear", 2: "auditar", 5: "sin configurar", 6: "avisar"}
 
 // SudoersOptions son las opciones "Defaults" que Adarve puede añadir.
 var SudoersOptions = map[string]bool{
@@ -488,13 +494,7 @@ func ValidateBefore(a rule.Action, before State) error {
 			if !ok {
 				return fmt.Errorf("modo ASR no numérico")
 			}
-			valid := false
-			for _, v := range ASRModes {
-				if float64(v) == n {
-					valid = true
-				}
-			}
-			if !valid {
+			if asrModeNames[int(n)] == "" || n != math.Trunc(n) {
 				return fmt.Errorf("modo ASR %v no válido", n)
 			}
 		}
@@ -526,9 +526,17 @@ func ValidateBefore(a rule.Action, before State) error {
 		if rt, ok := before["runtime"].(string); ok && !reSafeText.MatchString(rt) {
 			return fmt.Errorf("valor sysctl con saltos de línea")
 		}
-		if f, ok := before["file"].(map[string]any); ok {
-			if err := validateFileState(State(f)); err != nil {
-				return err
+		ifaces, _ := before["interfaces"].(map[string]any)
+		for name, v := range ifaces {
+			if name == "" || name == "." || name == ".." || strings.Contains(name, "/") || !reSafeText.MatchString(fmt.Sprint(v)) {
+				return fmt.Errorf("valor de la interfaz %q no válido", name)
+			}
+		}
+		for _, k := range []string{"file", "ufw"} {
+			if f, ok := before[k].(map[string]any); ok {
+				if err := validateFileState(State(f)); err != nil {
+					return err
+				}
 			}
 		}
 	case "kmod.block":

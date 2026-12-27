@@ -206,6 +206,7 @@ func run(ctx context.Context, name string, args ...string) (string, error) {
 	defer cancel()
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)
+	probes.Isolate(cmd)
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
 		return "", err

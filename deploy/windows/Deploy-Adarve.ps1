@@ -5,9 +5,9 @@
  Instala o actualiza Adarve a una versión fija desde una carpeta (un recurso
  compartido, el paquete de una aplicación Win32 de Intune o una copia
  local) y programa la ronda diaria. Es lo que ejecutan la GPO, Intune y
- Ansible (docs/17-guia-de-operacion.md), como SYSTEM o administrador:
+ Ansible (docs/operacion.md), como SYSTEM o administrador:
 
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File Deploy-Adarve.ps1 -Version v0.5.0
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File Deploy-Adarve.ps1 -Version v1.0.0
 
  La carpeta (-Source; por defecto, la del script) lleva el instalador y los
  ficheros de la release, sin cambiar:
@@ -19,8 +19,8 @@
    adarve_windows_arm64.zip     solo si hay equipos ARM
 
  Se puede ejecutar en cada arranque: si esa versión ya está instalada y
- programada, no cambia nada. install.ps1 comprueba la firma de checksums.txt
- y la suma del .zip antes de instalar.
+ programada, no cambia nada. install.ps1 comprueba la firma de checksums.txt,
+ la suma del .zip y que sea de esa versión antes de instalar.
 
  Parámetros:
    -Version <vX.Y.Z>   versión que debe quedar instalada (obligatoria)
@@ -80,11 +80,12 @@ function Get-AdarveArch {
     }
 }
 
-# Get-InstalledVersion devuelve la versión instalada (vX.Y.Z) o $null.
+# Get-InstalledVersion devuelve la versión instalada (vX.Y.Z), o $null si no hay
+# o si adarve.exe está corrupto: entonces se vuelve a instalar.
 function Get-InstalledVersion([string]$Exe) {
     if (-not (Test-Path -LiteralPath $Exe)) { return $null }
     $ErrorActionPreference = 'Continue'
-    $v = & $Exe version --short 2>$null | Select-Object -First 1
+    try { $v = & $Exe version --short 2>$null | Select-Object -First 1 } catch { return $null }
     if ($LASTEXITCODE -ne 0 -or -not $v) { return $null }
     return 'v' + ([string]$v).Trim().TrimStart('v')
 }
@@ -117,7 +118,7 @@ try {
         }
         if ($current) { Write-Log "Actualizando Adarve $current -> $Version" } else { Write-Log "Instalando Adarve $Version" }
         # En su propio proceso: install.ps1 termina con exit 1 si algo falla.
-        $code = Invoke-Exe (Join-Path $PSHOME 'powershell.exe') @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-Local', $zip, '-NoScan', '-NoOpen')
+        $code = Invoke-Exe (Join-Path $PSHOME 'powershell.exe') @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-Local', $zip, '-Version', $Version, '-NoScan', '-NoOpen')
         if ($code -ne 0) { throw "install.ps1 terminó con el código $code" }
         $current = Get-InstalledVersion $exe
         if ($current -ne $Version) { throw "Tras instalar, la versión es '$current' y no ${Version}: el .zip de $Source es de otra versión" }

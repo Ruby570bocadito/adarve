@@ -15,15 +15,18 @@ func detect(info *Info) {
 	info.Family = "windows"
 	info.IsAdmin = windows.GetCurrentProcessToken().IsElevated()
 
+	build, edition := 0, ""
 	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion`, registry.QUERY_VALUE|registry.WOW64_64KEY); err == nil {
 		name, _, _ := k.GetStringValue("ProductName")
 		display, _, _ := k.GetStringValue("DisplayVersion")
-		build, _, _ := k.GetStringValue("CurrentBuild")
+		current, _, _ := k.GetStringValue("CurrentBuild")
 		ubr, _, _ := k.GetIntegerValue("UBR")
 		installType, _, _ := k.GetStringValue("InstallationType")
+		edition, _, _ = k.GetStringValue("EditionID")
 		k.Close()
+		build, _ = strconv.Atoi(current)
 		// En Windows 11 el registro sigue diciendo "Windows 10".
-		if n, _ := strconv.Atoi(build); n >= 22000 && strings.HasPrefix(name, "Windows 10") {
+		if build >= 22000 && strings.HasPrefix(name, "Windows 10") {
 			name = "Windows 11" + strings.TrimPrefix(name, "Windows 10")
 		}
 		if installType == "Server Core" {
@@ -31,7 +34,7 @@ func detect(info *Info) {
 		}
 		info.Name = name
 		info.Version = display
-		info.Build = build + "." + strconv.FormatUint(ubr, 10)
+		info.Build = current + "." + strconv.FormatUint(ubr, 10)
 	}
 
 	productType := ""
@@ -70,4 +73,5 @@ func detect(info *Info) {
 	if info.DomainJoined || info.EntraJoined {
 		info.Tags = append(info.Tags, "windows-joined")
 	}
+	info.Tags = append(info.Tags, windowsFeatureTags(build, info.Role, edition)...)
 }

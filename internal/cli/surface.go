@@ -33,41 +33,32 @@ func newSurfaceCmd() *cobra.Command {
 	var f surfaceFlags
 	cmd := &cobra.Command{
 		Use:   "surface",
-		Short: "Analizar la superficie de ataque: qué servicios escuchan en la red (solo lectura)",
-		Long: `Responde a "¿qué puede tocar un atacante desde la red?":
+		Short: "Ver qué escucha en la red y quién puede llegar",
+		Long: `Dice qué programas aceptan conexiones, quién puede llegar a ellos según el
+firewall y qué conviene cerrar: servicios de riesgo, reglas demasiado abiertas,
+carpetas compartidas con todos y programas manipulados o sin firmar. Solo lee.
 
-  - servicios a la escucha con su dirección, alcance (red o solo local),
-    proceso y, en Windows, servicios que lo usan;
-  - servicios de riesgo expuestos (Telnet, SMB, RDP, Redis, Docker API…)
-    con el motivo y cómo cerrarlos;
-  - recursos compartidos (SMB, NFS, Samba) abiertos a todos;
-  - miembros con privilegios de administración.
+La puntuación va de 0 a 100 y baja con cada riesgo. Si hay un análisis guardado
+(--save), dice también qué ha cambiado desde entonces.
 
-Calcula una puntuación de exposición de 0 a 100 y, si hay un análisis
-guardado (--save), muestra qué ha cambiado desde entonces: servicios
-nuevos, puertos que el firewall deja más o menos abiertos y hallazgos
-nuevos o resueltos.
-
-Es de SOLO LECTURA; para corregir lo que abren las reglas del firewall,
-"adarve surface fix". Ejecuta como administrador o root para ver el
-proceso de cada puerto.`,
+Ejecútalo como administrador o con sudo: sin privilegios no se ven los
+programas de otros usuarios.`,
 		Example: `  adarve surface
-  adarve surface --all                 # incluir lo que solo escucha en localhost
-  adarve surface --format json > superficie.json
-  adarve surface -o superficie.html    # informe autocontenido para compartir o imprimir
-  adarve surface --save                # guardarlo para comparar con el próximo
-  adarve surface --save --fail-on-new  # código 3 si la exposición ha crecido (tareas programadas)
-  adarve surface --fail-on high        # código 2 si hay hallazgos altos o críticos (CI/CD)
-  adarve surface fix                   # plan para limitar a la red local lo abierto a cualquiera`,
+  adarve surface --all                 # también lo que solo escucha en local
+  adarve surface -o puertas.html       # un informe para compartir o imprimir
+  adarve surface --save                # el siguiente dirá qué ha cambiado
+  adarve surface --save --fail-on-new  # código 3 si la exposición ha crecido
+  adarve surface --fail-on high        # código 2 si hay algo alto o crítico
+  adarve surface fix                   # el plan para cerrarlo (Windows)`,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runSurface(f) },
 	}
 	fl := cmd.Flags()
-	fl.StringVarP(&f.format, "format", "f", "console", "salida estándar: console | json")
-	fl.StringArrayVarP(&f.outputs, "output", "o", nil, "guardar el análisis en ficheros .html (informe para compartir) o .json; se puede repetir")
-	fl.StringVar(&f.failOn, "fail-on", "", "salir con código 2 si hay hallazgos de esta severidad o mayor: critical | high | medium | low")
-	fl.BoolVarP(&f.all, "all", "a", false, "mostrar también los servicios que solo escuchan en el propio equipo")
-	fl.BoolVar(&f.save, "save", false, "guardar el análisis (HTML y JSON) para comparar con el siguiente")
-	fl.BoolVar(&f.failOnNew, "fail-on-new", false, "salir con código 3 si la exposición ha crecido desde el último análisis guardado")
+	fl.BoolVarP(&f.all, "all", "a", false, "enseñar también lo que solo escucha en el propio equipo")
+	fl.BoolVar(&f.save, "save", false, "guardar el análisis (HTML y JSON) para comparar el siguiente")
+	fl.StringArrayVarP(&f.outputs, "output", "o", nil, "guardar el análisis en un `fichero` .html o .json (se puede repetir)")
+	fl.StringVarP(&f.format, "format", "f", "console", formatUsage)
+	fl.StringVar(&f.failOn, "fail-on", "", "terminar con código 2 si hay algo de esta `severidad` o más: critical, high, medium o low")
+	fl.BoolVar(&f.failOnNew, "fail-on-new", false, "terminar con código 3 si la exposición ha crecido desde el último guardado")
 	cmd.AddCommand(newSurfaceFixCmd())
 	return cmd
 }
@@ -88,7 +79,7 @@ func attachSurfaceChanges(cfg config.Config, rep *surface.Report) (dir string, u
 	prev, err := report.LatestSurface(dir, rep.Host.Hostname)
 	switch {
 	case err != nil && !errors.Is(err, fs.ErrPermission):
-		fmt.Fprintln(os.Stderr, "aviso: no se pudo leer el último análisis guardado:", err)
+		warn("no se pudo leer el último análisis guardado: " + err.Error())
 	case prev != nil:
 		rep.Changes = surface.Diff(prev, rep)
 	}
@@ -130,7 +121,7 @@ func runSurface(f surfaceFlags) error {
 			return err
 		}
 	} else {
-		report.SurfaceConsole(os.Stdout, rep, all, stdoutStyle())
+		report.SurfaceConsole(stdout(), rep, all, stdoutStyle())
 	}
 	for _, output := range outputs {
 		var buf bytes.Buffer
@@ -152,7 +143,7 @@ func runSurface(f surfaceFlags) error {
 		if err := os.WriteFile(output, buf.Bytes(), 0o640); err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "  %s Análisis guardado: %s\n", report.Sym("→"), output)
+		sayErr("  %s Análisis guardado: %s\n", report.Sym("→"), output)
 	}
 	if f.save {
 		if !userDir {
@@ -167,7 +158,7 @@ func runSurface(f surfaceFlags) error {
 		if !userDir {
 			_ = config.GrantUserRead(dir)
 		}
-		fmt.Fprintf(os.Stderr, "  %s Análisis guardado para comparar con el próximo: %s\n", report.Sym("→"), h)
+		sayErr("  %s Análisis guardado para comparar el siguiente: %s\n", report.Sym("→"), h)
 	}
 	if f.failOnNew && rep.Changes != nil {
 		for _, c := range rep.Changes.Items {

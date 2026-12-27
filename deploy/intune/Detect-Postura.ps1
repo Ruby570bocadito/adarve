@@ -2,7 +2,7 @@
 # escribe una línea con la puntuación, que Intune muestra por equipo. Si la
 # puntuación es menor que $MinScore, termina con 1 («con problemas») e
 # Intune ejecuta Remediate-Postura.ps1, si lo has asignado.
-# Ver docs/17-guia-de-operacion.md.
+# Ver docs/operacion.md.
 $MinScore = 80
 
 # Los textos van sin tildes: Intune recoge la salida con la página de

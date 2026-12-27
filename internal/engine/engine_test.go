@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -291,6 +292,45 @@ func TestEvalComposite(t *testing.T) {
 	}
 }
 
+// La evidencia de un grupo es la de la comprobación que decide, también para
+// quien baja por la primera hija con su mismo estado (los informes).
+func TestCompositeEvidence(t *testing.T) {
+	e := New()
+	ctx := probes.WithSession(context.Background(), probes.NewSession())
+	def := leaf("missing", "eq", "x")
+	def.HasDefault, def.Default = true, "d"
+	// La directiva, si está, prevalece sobre el ajuste local.
+	policyOr := func(policy string, local rule.Check) rule.Check {
+		return rule.Check{Any: []rule.Check{leaf(policy, "eq", "x"), {All: []rule.Check{leaf(policy, "absent", nil), local}}}}
+	}
+	const byDefault = "no configurado explícitamente: se aplica el valor por defecto del sistema"
+	for name, c := range map[string]struct {
+		check       rule.Check
+		status      Status
+		actual, msg string
+	}{
+		"falla el ajuste local":           {policyOr("missing", leaf("a", "eq", "x")), Fail, "a", ""},
+		"falla el valor por defecto":      {policyOr("missing", def), Fail, "d (por defecto)", byDefault},
+		"falla la directiva":              {policyOr("p", leaf("a", "eq", "x")), Fail, "p", ""},
+		"cumple el ajuste local":          {policyOr("missing", leaf("a", "eq", "a")), Pass, "a", ""},
+		"cumple la directiva":             {policyOr("x", leaf("a", "eq", "x")), Pass, "x", ""},
+		"en un all, lo que falta importa": {rule.Check{All: []rule.Check{leaf("missing", "eq", "x"), def}}, Fail, "no configurado", ""},
+		"el motivo es del mismo valor":    {rule.Check{All: []rule.Check{leaf("a", "eq", "x"), def}}, Fail, "a", ""},
+		"no evaluado":                     {policyOr("missing", leaf("priv", "eq", "x")), Skipped, "", "solo como administrador"},
+	} {
+		ev := e.evalCheck(ctx, c.check)
+		if ev.Status != c.status || ev.Actual != c.actual || ev.Message != c.msg {
+			t.Errorf("%s: %s %q %q", name, ev.Status, ev.Actual, ev.Message)
+		}
+		for len(ev.Children) > 0 {
+			ev = ev.Children[slices.IndexFunc(ev.Children, func(ch Eval) bool { return ch.Status == ev.Status })]
+		}
+		if ev.Actual != c.actual {
+			t.Errorf("%s: los informes enseñan %q", name, ev.Actual)
+		}
+	}
+}
+
 func TestScore(t *testing.T) {
 	crit := &rule.Rule{ID: "T-X-1", Severity: rule.SevCritical, Category: "A"}
 	low := &rule.Rule{ID: "T-X-2", Severity: rule.SevLow, Category: "B"}
@@ -321,6 +361,23 @@ func TestScore(t *testing.T) {
 	}
 }
 
+// 100 solo si no falla nada: un control bajo que falla entre muchos superados
+// no puede redondearse hasta ahí (ni en el total ni en su categoría).
+func TestScoreHundredOnlyWithoutFailures(t *testing.T) {
+	low := &rule.Rule{ID: "T-X-1", Severity: rule.SevLow, Category: "A"}
+	high := &rule.Rule{ID: "T-X-2", Severity: rule.SevHigh, Category: "A"}
+	res := []Result{{Rule: low, Eval: Eval{Status: Fail}}}
+	for range 60 {
+		res = append(res, Result{Rule: high, Eval: Eval{Status: Pass}})
+	}
+	if s := ComputeScore(res); s.Value != 99 || s.ByCategory[0].Value != 99 { // 300 / 301
+		t.Errorf("con un fallo: %d y %d en su categoría, quiero 99", s.Value, s.ByCategory[0].Value)
+	}
+	if s := ComputeScore(res[1:]); s.Value != 100 || s.ByCategory[0].Value != 100 {
+		t.Errorf("sin fallos: %d y %d en su categoría, quiero 100", s.Value, s.ByCategory[0].Value)
+	}
+}
+
 // En "any", un hijo con error y otro fallido da error (el que no se pudo
 // evaluar quizá cumplía), no un fallo.
 func TestEvalAnyErrorBeforeFail(t *testing.T) {
@@ -347,6 +404,36 @@ func TestRequires(t *testing.T) {
 	e.HostTags = append(e.HostTags, "windows-joined")
 	if res := e.Run(context.Background(), []*rule.Rule{r}, nil); res[0].Status != Pass {
 		t.Errorf("equipo unido: %s", res[0].Status)
+	}
+}
+
+// when: lo que no es para este equipo se salta como si no estuviera; si no
+// queda nada, el control no aplica y dice por qué.
+func TestWhen(t *testing.T) {
+	e := New()
+	e.HostTags = []string{"windows-client", "windows", "windows-build-22621"}
+	ctx := probes.WithSession(context.Background(), probes.NewSession())
+	on := func(c rule.Check, tags ...string) rule.Check { c.When = tags; return c }
+	ok, bad := leaf("a", "eq", "a"), leaf("a", "eq", "x")
+	const old, dc = "!windows-build-22621", "windows-dc"
+	const notOld = "no aplica a Windows 11 22H2, Windows Server 2025 o posteriores"
+	for name, c := range map[string]struct {
+		check    rule.Check
+		status   Status
+		msg      string
+		children int
+	}{
+		"all salta un fallo ajeno":    {rule.Check{All: []rule.Check{ok, on(bad, old)}}, Pass, "", 1},
+		"any salta un acierto ajeno":  {rule.Check{Any: []rule.Check{bad, on(ok, dc)}}, Fail, "", 1},
+		"deben cumplirse todas":       {rule.Check{Any: []rule.Check{bad, on(ok, "windows-client", dc)}}, Fail, "", 1},
+		"cumplida, cuenta":            {rule.Check{All: []rule.Check{ok, on(bad, "windows-client", "!windows-dc")}}, Fail, "", 2},
+		"no queda nada":               {rule.Check{All: []rule.Check{on(ok, old), on(bad, old), on(ok, dc)}}, NA, notOld + "; requiere la plataforma windows-dc", 0},
+		"grupo entero de otro equipo": {on(rule.Check{All: []rule.Check{bad}}, old), NA, notOld, 0},
+		"hoja de otro equipo":         {on(bad, old), NA, notOld, 0},
+	} {
+		if ev := e.evalCheck(ctx, c.check); ev.Status != c.status || ev.Message != c.msg || len(ev.Children) != c.children {
+			t.Errorf("%s: %s %q, %d hijos", name, ev.Status, ev.Message, len(ev.Children))
+		}
 	}
 }
 

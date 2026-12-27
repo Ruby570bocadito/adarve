@@ -24,8 +24,16 @@ type FirewallProfile struct {
 	Bit          int    `json:"-"`
 	Enabled      bool   `json:"enabled"`
 	BlockInbound bool   `json:"block_inbound"` // acción de entrada por defecto: bloquear
-	Active       bool   `json:"active"`        // perfil de alguna red conectada ahora
+	// BlockAll es «bloquear todas las conexiones entrantes»: tampoco entra
+	// lo que permiten las reglas.
+	BlockAll bool `json:"block_all,omitempty"`
+	Active   bool `json:"active"` // perfil de alguna red conectada ahora
 }
+
+// byRules indica si en el perfil deciden las reglas de permiso: no hacen
+// falta con el firewall apagado o la entrada abierta, ni valen con todo
+// bloqueado.
+func (p FirewallProfile) byRules() bool { return p.Enabled && p.BlockInbound && !p.BlockAll }
 
 // FirewallRule es una regla de entrada habilitada.
 type FirewallRule struct {
@@ -71,12 +79,20 @@ type Firewall struct {
 	// (completas) o "com" (HNetCfg.FwPolicy2, sin dispositivos de confianza
 	// ni IPsec); en Linux, "nftables", "iptables" o ambos.
 	Source string `json:"source,omitempty"`
-	// InputPolicy es, en Linux, la acción por defecto de la entrada: drop si
-	// se descarta lo que no permite una regla, accept si no.
+	// InputPolicy es, en Linux, qué pasa con una conexión que ninguna regla
+	// menciona: PolicyDrop, PolicyAccept o PolicyUnknown. Vacía si el firewall
+	// no tiene reglas de entrada.
 	InputPolicy string `json:"input_policy,omitempty"`
 
 	nf *netfilter // Linux
 }
+
+// Valores de Firewall.InputPolicy.
+const (
+	PolicyDrop    = "drop"
+	PolicyAccept  = "accept"
+	PolicyUnknown = "unknown" // depende de condiciones que no se evalúan
+)
 
 // Linux indica si es el cortafuegos del kernel de Linux.
 func (fw *Firewall) Linux() bool { return fw.nf != nil }
@@ -138,6 +154,10 @@ func (fw *Firewall) Evaluate(p Port) Access {
 	for _, prof := range fw.Active() {
 		if !prof.Enabled {
 			return Access{State: FirewallOpen, Why: "firewall desactivado en el perfil " + prof.Name}
+		}
+		if prof.BlockAll {
+			blocked = appendOnce(blocked, "el perfil "+prof.Name+" bloquea todas las conexiones entrantes")
+			continue
 		}
 		if r := fw.fullBlock(p, prof.Bit); r != nil {
 			blocked = appendOnce(blocked, fmt.Sprintf("regla de bloqueo «%s»", r.Name))
@@ -272,7 +292,7 @@ func accessFrom(label string) string {
 func (fw *Firewall) AllowAll() []FirewallRule {
 	active := 0
 	for _, p := range fw.Active() {
-		if p.Enabled && p.BlockInbound {
+		if p.byRules() {
 			active |= p.Bit
 		}
 	}
@@ -294,7 +314,7 @@ func (fw *Firewall) AllowAll() []FirewallRule {
 func (fw *Firewall) UserAllowAll() []FirewallRule {
 	active := 0
 	for _, p := range fw.Active() {
-		if p.Enabled && p.BlockInbound {
+		if p.byRules() {
 			active |= p.Bit
 		}
 	}
@@ -346,7 +366,7 @@ func ruleSelector(rules []FirewallRule) string {
 
 // limitCmd es el comando para limitar unas reglas a la red local.
 func limitCmd(ids []string) string {
-	return fmt.Sprintf("Para que solo se llegue desde tu red local: adarve surface fix (con instantánea y rollback) o, a mano, "+
+	return fmt.Sprintf("Para que solo se llegue desde tu red local: adarve surface fix (guarda antes lo que había y se puede deshacer). A mano: "+
 		"Set-NetFirewallRule -Name %s -RemoteAddress LocalSubnet (se deshace con -RemoteAddress Any).", psList(ids))
 }
 

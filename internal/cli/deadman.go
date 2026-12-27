@@ -10,24 +10,41 @@ import (
 
 	"github.com/Ruby570bocadito/adarve/internal/config"
 	"github.com/Ruby570bocadito/adarve/internal/remediate"
-	"github.com/Ruby570bocadito/adarve/internal/report"
 	"github.com/Ruby570bocadito/adarve/internal/schedule"
 )
+
+// withDeadman conecta al ejecutor la confirmación del acceso remoto y el
+// dead-man switch persistente. Lo usa todo cambio que toque el acceso remoto
+// (harden, surface fix y la consola): la misma red de seguridad para todos.
+func withDeadman(x *remediate.Executor, storeDir string, h changeHooks) {
+	x.ConfirmRemote = h.confirm
+	x.ArmDeadman = func(id string, t time.Duration) error { return armDeadman(storeDir, id, t, h.notice) }
+	x.DisarmDeadman = func(id string) {
+		if err := disarmDeadman(id, true); err != nil {
+			h.notice("La tarea del dead-man switch se retirará sola al vencer el plazo ("+err.Error()+").", false)
+		}
+	}
+}
 
 // armDeadman arma el dead-man switch del cambio id. Primero como tarea del
 // sistema (un servicio de systemd o una tarea de SYSTEM del Programador de
 // tareas), que sobrevive al cierre de la sesión y a un reinicio. Si no se
 // puede, como proceso independiente, que solo sobrevive al cierre de la
-// sesión, y lo avisa.
-func armDeadman(s report.Style, storeDir, id string, timeout time.Duration) error {
-	err := armDeadmanTask(id)
-	if err == nil {
-		fmt.Printf("  %s %s\n", s.Dim("·"), s.Dim("Dead-man switch armado como tarea del sistema: actúa aunque se corte la sesión o se reinicie el equipo."))
+// sesión, y lo avisa. Si tampoco se puede, dice por qué y devuelve el error:
+// el ejecutor no aplica entonces ningún cambio de acceso remoto.
+func armDeadman(storeDir, id string, timeout time.Duration, notice func(string, bool)) error {
+	taskErr := armDeadmanTask(id)
+	if taskErr == nil {
+		notice("Si no confirmas, lo deshace una tarea del sistema (dead-man switch), aunque se corte la sesión o se reinicie el equipo.", false)
 		return nil
 	}
-	fmt.Printf("  %s El dead-man switch no sobrevivirá a un reinicio (%s): no reinicies el equipo hasta confirmar o hasta que venza el plazo.\n",
-		s.Yellow(report.Sym("⚠")), report.Clean(err.Error()))
-	return remediate.SpawnDeadman(storeDir, id, timeout)
+	if err := remediate.SpawnDeadman(storeDir, id, timeout); err != nil {
+		err = fmt.Errorf("ni como tarea del sistema (%w) ni como proceso independiente (%w)", taskErr, err)
+		notice("No se aplica ningún cambio que pueda cortar el acceso remoto: el dead-man switch no se puede armar "+err.Error()+".", true)
+		return err
+	}
+	notice("El dead-man switch no sobrevivirá a un reinicio ("+taskErr.Error()+"): no reinicies el equipo hasta confirmar o hasta que venza el plazo.", true)
+	return nil
 }
 
 func armDeadmanTask(id string) error {

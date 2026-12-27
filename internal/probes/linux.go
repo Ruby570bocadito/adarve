@@ -25,6 +25,10 @@ func init() {
 	Register(systemdProbe{})
 	Register(mountProbe{})
 	Register(packageProbe{})
+	Register(sudoersProbe{})
+	Register(accountsProbe{})
+	Register(aptConfigProbe{})
+	fromHost = func(path string) bool { return strings.HasPrefix(path, "/sys/") && inContainer() }
 }
 
 // inContainer detecta si Adarve se ejecuta dentro de un contenedor. En ese
@@ -45,6 +49,9 @@ func sysTool(name string) (string, bool) {
 
 // --- sysctl: parámetros del kernel en ejecución ----------------------------
 
+// procSys es /proc/sys. Variable para las pruebas.
+var procSys = "/proc/sys"
+
 type sysctlProbe struct{}
 
 func (sysctlProbe) Name() string         { return "sysctl" }
@@ -55,18 +62,85 @@ func (sysctlProbe) Collect(_ context.Context, p Params) (Observation, error) {
 		return Observation{}, err
 	}
 	key := p.String("key")
-	path := "/proc/sys/" + strings.ReplaceAll(key, ".", "/")
-	src := "sysctl " + key
-	b, err := os.ReadFile(path)
+	// Los contenedores solo tienen red propia: el resto de parámetros es el
+	// kernel del host.
+	if inContainer() && !strings.HasPrefix(key, "net.ipv4.") && !strings.HasPrefix(key, "net.ipv6.") {
+		return Observation{}, NotApplicable("el kernel lo configura el host, no el contenedor")
+	}
+	path, src := filepath.Join(procSys, strings.ReplaceAll(key, ".", "/")), "sysctl "+key
+	if strings.Contains(key, ".conf.*.") {
+		return sysctlInterfaces(path, src)
+	}
+	v, err := readSysctl(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Observation{Found: false, Source: src}, nil
 	}
 	if err != nil {
 		return Observation{}, err
 	}
-	return Observation{Found: true, Source: src, Fields: map[string]any{
-		"value": strings.Join(strings.Fields(string(b)), " "),
-	}}, nil
+	return Observation{Found: true, Source: src, Fields: map[string]any{"value": v}}, nil
+}
+
+func readSysctl(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	return strings.Join(strings.Fields(string(b)), " "), err
+}
+
+// sysctlInterfaces lee un parámetro de red de todas las interfaces
+// (net.ipv4.conf.*.rp_filter) y calcula el valor que aplica el kernel, que
+// combina el de conf/all con el de cada una. El valor general es el de una
+// interfaz nueva (conf/default). Las que ya hay van como variantes, porque
+// conservan el suyo aunque cambie default.
+func sysctlInterfaces(pattern, src string) (Observation, error) {
+	dir, name := filepath.Dir(filepath.Dir(pattern)), filepath.Base(pattern)
+	family := filepath.Base(filepath.Dir(dir))
+	number := func(iface, name string) (int, error) {
+		v, err := readSysctl(filepath.Join(dir, iface, name))
+		if err != nil {
+			return 0, err
+		}
+		return strconv.Atoi(v)
+	}
+	all, err := number("all", name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Observation{Found: false, Source: src}, nil
+	}
+	if err != nil {
+		return Observation{}, err
+	}
+	ifaces, err := os.ReadDir(dir)
+	if err != nil {
+		return Observation{}, err
+	}
+	obs := Observation{Found: true, Source: src}
+	for _, e := range ifaces {
+		iface := e.Name()
+		if iface == "all" || iface == "lo" { // a lo no llega nada de la red
+			continue
+		}
+		own, err := number(iface, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // la interfaz acaba de desaparecer
+		}
+		if err != nil {
+			return Observation{}, err
+		}
+		forwarding, err := number(iface, "forwarding")
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return Observation{}, err
+		}
+		v, ok := effectiveSysctl(family, name, all, own, forwarding != 0)
+		if !ok {
+			return Observation{}, fmt.Errorf("no se sabe cómo combina el kernel %s con conf/all", name)
+		}
+		if iface == "default" {
+			obs.Fields = map[string]any{"value": v}
+			obs.Source += fmt.Sprintf(" (all=%d, default=%d)", all, own)
+			continue
+		}
+		obs.Variants = append(obs.Variants, Variant{Value: v, When: iface, Anyone: true})
+	}
+	return obs, nil
 }
 
 // --- file: existencia, permisos y propietario ------------------------------
@@ -149,14 +223,21 @@ func lookupGroup(gid uint32) string {
 
 // --- sshd: configuración EFECTIVA del servidor OpenSSH --------------------
 
+// Rutas de sshd. Variables para las pruebas.
+var (
+	sshdBinaries   = []string{"/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"}
+	sshdConfigPath = "/etc/ssh/sshd_config"
+)
+
 type sshdProbe struct{}
 
 func (sshdProbe) Name() string         { return "sshd" }
 func (sshdProbe) DefaultField() string { return "value" }
 
 type sshdConfig struct {
-	values map[string]string
-	source string
+	values  map[string]string
+	matches []sshdBlock
+	source  string
 }
 
 func (sshdProbe) Collect(ctx context.Context, p Params) (Observation, error) {
@@ -168,40 +249,60 @@ func (sshdProbe) Collect(ctx context.Context, p Params) (Observation, error) {
 		return Observation{}, err
 	}
 	key := strings.ToLower(p.String("key"))
-	v, ok := cfg.values[key]
-	src := cfg.source + " → " + key
-	if !ok {
-		return Observation{Found: false, Source: src}, nil
+	v, when, ok, variants := sshdLookup(cfg.values, cfg.matches, key)
+	obs := Observation{Found: ok, Source: cfg.source + " → " + key, Variants: variants}
+	if when != "" {
+		obs.Source += " (" + when + ")"
 	}
-	return Observation{Found: true, Source: src, Fields: map[string]any{"value": v}}, nil
+	if ok {
+		obs.Fields = map[string]any{"value": v}
+	}
+	return obs, nil
 }
 
 func loadSSHD(ctx context.Context) (sshdConfig, error) {
 	bin := ""
-	for _, c := range []string{"/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"} {
+	for _, c := range sshdBinaries {
 		if _, err := os.Stat(c); err == nil {
 			bin = c
 			break
 		}
 	}
-	const confPath = "/etc/ssh/sshd_config"
-	_, confErr := os.Stat(confPath)
-	if bin == "" && confErr != nil {
+	if bin == "" { // sshd_config puede quedar de un paquete desinstalado
 		return sshdConfig{}, NotApplicable("el servidor OpenSSH no está instalado")
 	}
 	// Preferimos "sshd -T": es la configuración que sshd usa de verdad,
-	// incluidos los valores por defecto y los ficheros Include.
-	if bin != "" {
-		res, err := runCmd(ctx, bin, "-T")
-		if err == nil && res.ExitCode == 0 && strings.Contains(res.Stdout, "permitrootlogin") {
-			return sshdConfig{values: parseSSHDTest(res.Stdout), source: "sshd -T"}, nil
-		}
-	}
-	read := func(path string) (string, error) {
+	// incluidos los valores por defecto y los ficheros Include. Los bloques
+	// Match no los muestra: esos se leen siempre del fichero.
+	blocks, err := parseSSHDConfig(sshdConfigPath, func(path string) (string, error) {
 		b, err := readFileLimited(path)
 		return string(b), err
+	}, globReadable)
+	res, testErr := runCmd(ctx, bin, "-T")
+	if testErr == nil && res.ExitCode == 0 && strings.Contains(res.Stdout, "permitrootlogin") &&
+		(err == nil || errors.Is(err, fs.ErrNotExist)) {
+		cfg := sshdConfig{values: parseSSHDTest(res.Stdout), source: "sshd -T"}
+		if err == nil {
+			cfg.matches = blocks[1:]
+		}
+		return cfg, nil
 	}
-	return sshdConfig{values: parseSSHDConfig(confPath, read, filepath.Glob), source: confPath}, nil
+	if err != nil {
+		return sshdConfig{}, permissionErr(err, "la configuración de sshd ("+err.Error()+")")
+	}
+	return sshdConfig{values: blocks[0].values, matches: blocks[1:], source: sshdConfigPath}, nil
+}
+
+// globReadable es filepath.Glob, pero da error si no puede leer la carpeta:
+// Glob devuelve lo mismo que si estuviera vacía.
+func globReadable(pattern string) ([]string, error) {
+	if !strings.ContainsAny(pattern, "*?[") {
+		return []string{pattern}, nil
+	}
+	if _, err := os.ReadDir(filepath.Dir(pattern)); errors.Is(err, fs.ErrPermission) {
+		return nil, err
+	}
+	return filepath.Glob(pattern)
 }
 
 // --- kmod: módulos del kernel ----------------------------------------------
@@ -248,24 +349,48 @@ func (kmodProbe) Collect(ctx context.Context, p Params) (Observation, error) {
 	}
 	installDisabled, blacklisted, installCmd := modprobeDirectives(texts, name)
 
-	return Observation{Found: true, Source: "módulo " + name, Fields: map[string]any{
-		"loaded":           loaded,
-		"available":        available[name],
+	source, builtin := "módulo "+name, BuiltinModule(name)
+	if builtin {
+		source += " (compilado dentro del kernel)"
+	}
+	return Observation{Found: true, Source: source, Fields: map[string]any{
+		"loaded":           loaded || builtin,
+		"available":        available[name] || builtin,
 		"install_disabled": installDisabled,
 		"install_command":  installCmd,
 		"blacklisted":      blacklisted,
 	}}, nil
 }
 
-// buildModuleIndex recorre /lib/modules/<kernel> una vez por escaneo.
-func buildModuleIndex() (map[string]bool, error) {
-	idx := map[string]bool{}
+// modulesDir es la carpeta con los módulos del kernel en marcha. Variable para
+// las pruebas.
+var modulesDir = func() string {
 	rel, err := os.ReadFile("/proc/sys/kernel/osrelease")
 	if err != nil {
-		return idx, nil
+		return ""
 	}
-	root := filepath.Join("/lib/modules", strings.TrimSpace(string(rel)))
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error { // #nosec G703 -- /lib/modules/<versión del kernel>, que da el propio kernel
+	return filepath.Join("/lib/modules", strings.TrimSpace(string(rel)))
+}
+
+// BuiltinModule indica si un módulo va compilado dentro del kernel: funciona
+// siempre y modprobe no lo puede bloquear ni descargar.
+func BuiltinModule(name string) bool {
+	b, err := os.ReadFile(filepath.Join(modulesDir(), "modules.builtin"))
+	if err != nil {
+		return false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if normModule(strings.TrimSuffix(filepath.Base(l), ".ko")) == normModule(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildModuleIndex recorre la carpeta de módulos una vez por escaneo.
+func buildModuleIndex() (map[string]bool, error) {
+	idx := map[string]bool{}
+	_ = filepath.WalkDir(modulesDir(), func(path string, d fs.DirEntry, err error) error { // #nosec G703 -- /lib/modules/<versión del kernel>, que da el propio kernel
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -368,17 +493,16 @@ func (packageProbe) Collect(ctx context.Context, p Params) (Observation, error) 
 	if err := p.Require("name"); err != nil {
 		return Observation{}, err
 	}
-	name := p.String("name")
-	if dpkg, ok := sysTool("dpkg-query"); ok {
+	name, manager := p.String("name"), platform.PackageManager()
+	if dpkg, ok := sysTool("dpkg-query"); ok && manager != "rpm" {
 		res, err := runCmd(ctx, dpkg, "-W", "-f=${db:Status-Abbrev}|${Version}", "--", name)
 		if err != nil {
 			return Observation{}, err
 		}
 		status, ver, _ := strings.Cut(res.Stdout, "|")
-		installed := res.ExitCode == 0 && strings.HasPrefix(status, "ii")
-		return pkgObs("dpkg "+name, installed, ver), nil
+		return pkgObs("dpkg "+name, res.ExitCode == 0 && dpkgInstalled(status), ver), nil
 	}
-	if rpm, ok := sysTool("rpm"); ok {
+	if rpm, ok := sysTool("rpm"); ok && manager != "dpkg" {
 		res, err := runCmd(ctx, rpm, "-q", "--qf", "%{VERSION}-%{RELEASE}", "--", name)
 		if err != nil {
 			return Observation{}, err
@@ -393,4 +517,100 @@ func pkgObs(src string, installed bool, ver string) Observation {
 		return Observation{Found: false, Source: src, Fields: map[string]any{"installed": false}}
 	}
 	return Observation{Found: true, Source: src, Fields: map[string]any{"installed": true, "version": ver}}
+}
+
+// --- sudoers: quién puede usar sudo y cómo ----------------------------------
+
+type sudoersProbe struct{}
+
+func (sudoersProbe) Name() string         { return "sudoers" }
+func (sudoersProbe) DefaultField() string { return "grants" }
+
+func (sudoersProbe) Collect(context.Context, Params) (Observation, error) {
+	impl, file := platform.SudoImplementation(), "/etc/sudoers"
+	if impl == "" {
+		return Observation{}, NotApplicable("sudo no está instalado")
+	}
+	if impl == platform.TagSudoRS {
+		if _, err := os.Stat("/etc/sudoers-rs"); err == nil { // si existe, sudo-rs solo lee este
+			file = "/etc/sudoers-rs"
+		}
+	}
+	var files []string
+	read := func(p string) (string, error) {
+		b, err := readFileLimited(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		files = append(files, p)
+		return decodeText(b), permissionErr(err, p)
+	}
+	lines, err := parseSudoers(file, read, func(dir string) ([]string, error) {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		var names []string
+		for _, e := range entries {
+			if !e.IsDir() {
+				names = append(names, e.Name())
+			}
+		}
+		return names, permissionErr(err, dir)
+	})
+	if err != nil {
+		return Observation{}, err
+	}
+	group, err := readFileLimited("/etc/group")
+	if err != nil {
+		return Observation{}, err
+	}
+	pty := impl == platform.TagSudoRS || sudoUsesPTY(platform.SudoVersion())
+	fields := sudoersFacts(lines, pty)
+	fields["grants"] = append(adminGroups(string(group), lines), fields["grants"].([]string)...)
+	return Observation{Found: true, Source: strings.Join(files, ", "), Fields: fields}, nil
+}
+
+// --- accounts: cuentas locales que pueden abrir sesión ------------------------
+
+type accountsProbe struct{}
+
+func (accountsProbe) Name() string         { return "accounts" }
+func (accountsProbe) DefaultField() string { return "login" }
+
+func (accountsProbe) Collect(context.Context, Params) (Observation, error) {
+	b, err := readFileLimited("/etc/passwd")
+	if err != nil {
+		return Observation{}, err
+	}
+	return Observation{Found: true, Source: "/etc/passwd", Fields: map[string]any{"login": loginAccounts(decodeText(b))}}, nil
+}
+
+// --- apt_config: opciones de APT con su valor final ---------------------------
+
+type aptConfigProbe struct{}
+
+func (aptConfigProbe) Name() string         { return "apt_config" }
+func (aptConfigProbe) DefaultField() string { return "value" }
+
+func (aptConfigProbe) Collect(ctx context.Context, p Params) (Observation, error) {
+	if err := p.Require("key"); err != nil {
+		return Observation{}, err
+	}
+	bin, ok := sysTool("apt-config")
+	if !ok {
+		return Observation{}, NotApplicable("no se encontró apt-config")
+	}
+	dump, err := cached(ctx, "apt-config", func() (string, error) {
+		res, err := runCmd(ctx, bin, "dump")
+		if err == nil && res.ExitCode != 0 {
+			err = fmt.Errorf("apt-config: %s", truncate(strings.TrimSpace(res.Stderr), 200))
+		}
+		return res.Stdout, err
+	})
+	if err != nil {
+		return Observation{}, err
+	}
+	value, found := aptOption(dump, p.String("key"))
+	return Observation{Found: found, Source: "apt-config " + p.String("key"), Fields: map[string]any{"value": value}}, nil
 }

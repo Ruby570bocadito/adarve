@@ -1,6 +1,6 @@
 # adarve.report/v1 · engine.Report · json
 # informe de escaneo (adarve scan --format json, informes guardados)
-# Generado por internal/compat (go test ./internal/compat -update). Ver docs/16-formatos-y-compatibilidad.md.
+# Generado por internal/compat (go test ./internal/compat -update). Ver docs/formatos.md.
 changes.fixed: lista
 changes.fixed[].after: texto (engine.Status)
 changes.fixed[].before: texto (engine.Status)
@@ -17,8 +17,10 @@ changes.regressions[].title: texto
 changes.regressions[]: objeto
 changes.score_before: número
 changes.since: fecha RFC 3339
+changes.unscored_before: booleano (opcional)
 changes: objeto (opcional)
 duration_ms: número
+filtered: booleano (opcional)
 finished_at: fecha RFC 3339
 host.arch: texto
 host.build: texto (opcional)

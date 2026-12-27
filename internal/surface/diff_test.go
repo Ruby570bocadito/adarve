@@ -28,12 +28,12 @@ func TestDiff(t *testing.T) {
 		port(22, "tcp", "sshd.exe", FirewallOpen, ""),
 		port(445, "tcp", "System", FirewallOpen, ""),
 		port(3389, "tcp", "svchost.exe", FirewallLimited, "la red local"),
-		port(8766, "tcp", "AutoClaw.exe", FirewallOpen, ""),
+		port(8766, "tcp", "Escaner.exe", FirewallOpen, ""),
 		port(5353, "udp", "chrome.exe", FirewallOpen, ""),
 		{Proto: "udp", Port: 61000, Scope: ScopeNetwork, Ephemeral: true, Process: "svchost.exe"},
 	}, Findings: []Finding{
 		{ID: "SURF-PORT-445", Severity: rule.SevHigh, Subject: "445/tcp", Title: "SMB accesible desde la red (System)"},
-		{ID: "SURF-APPS-OPEN", Severity: rule.SevLow, Subject: "8766/tcp", Title: "AutoClaw.exe (8766/tcp) acepta conexiones desde cualquier dirección"},
+		{ID: "SURF-APPS-OPEN", Severity: rule.SevLow, Subject: "8766/tcp", Title: "Escaner.exe (8766/tcp) acepta conexiones desde cualquier dirección"},
 	}}
 	ch := Diff(prev, cur)
 	if !ch.Since.Equal(ayer) || ch.ScoreBefore != 70 {
@@ -45,8 +45,8 @@ func TestDiff(t *testing.T) {
 	}
 	want := []string{
 		"worse 445/tcp (System): limitado: la red local → abierto a cualquiera",
-		"new 8766/tcp (AutoClaw.exe) escucha en la red: abierto a cualquiera",
-		"finding AutoClaw.exe (8766/tcp) acepta conexiones desde cualquier dirección",
+		"new 8766/tcp (Escaner.exe) escucha en la red: abierto a cualquiera",
+		"finding Escaner.exe (8766/tcp) acepta conexiones desde cualquier dirección",
 		"better 3389/tcp (svchost.exe): abierto a cualquiera → limitado: la red local",
 		"gone 8080/tcp (app.exe) ya no escucha en la red",
 		"resolved RDP accesible desde la red (svchost.exe)",

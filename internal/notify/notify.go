@@ -54,10 +54,13 @@ type Event struct {
 	Lines        []string  `json:"lines"`
 	ScanScore    int       `json:"scan_score"`
 	SurfaceScore int       `json:"surface_score"`
-	Regressions  []string  `json:"regressions,omitempty"`
-	NewExposure  []string  `json:"new_exposure,omitempty"`
-	Errors       []string  `json:"errors,omitempty"`
-	Test         bool      `json:"test,omitempty"`
+	// Esa parte falló o no se pudo evaluar: su 0 no es una puntuación.
+	ScanUnscored    bool     `json:"scan_unscored,omitempty"`
+	SurfaceUnscored bool     `json:"surface_unscored,omitempty"`
+	Regressions     []string `json:"regressions,omitempty"`
+	NewExposure     []string `json:"new_exposure,omitempty"`
+	Errors          []string `json:"errors,omitempty"`
+	Test            bool     `json:"test,omitempty"`
 }
 
 // Text es el aviso en texto: el título y una línea por dato.
@@ -124,6 +127,10 @@ func FormatFor(u *url.URL) string {
 	return FormatJSON
 }
 
+// slackText deja sin efecto los enlaces y las menciones de Slack (<!channel>):
+// un aviso lleva nombres de programas, y ese nombre lo elige quien los arranca.
+var slackText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
 // request prepara la petición del webhook en el formato pedido.
 func request(ctx context.Context, u *url.URL, format, userAgent string, ev Event) (*http.Request, error) {
 	target := *u
@@ -149,9 +156,10 @@ func request(ctx context.Context, u *url.URL, format, userAgent string, ev Event
 		body = map[string]any{"topic": topic, "title": ev.Title, "message": strings.Join(ev.Lines, "\n"),
 			"priority": priority, "tags": []string{tag, "shield"}}
 	case FormatSlack:
-		body = map[string]any{"text": "*" + ev.Title + "*\n" + strings.Join(ev.Lines, "\n")}
+		body = map[string]any{"text": slackText.Replace("*" + ev.Title + "*\n" + strings.Join(ev.Lines, "\n"))}
 	case FormatDiscord:
-		body = map[string]any{"username": "Adarve", "content": truncate("**"+ev.Title+"**\n"+strings.Join(ev.Lines, "\n"), 1900)}
+		body = map[string]any{"username": "Adarve", "content": truncate("**"+ev.Title+"**\n"+strings.Join(ev.Lines, "\n"), 1900),
+			"allowed_mentions": map[string]any{"parse": []string{}}} // ni @everyone ni a nadie
 	case FormatTeams:
 		// Tarjeta adaptable: la admiten los flujos de Teams (Workflows) y
 		// los conectores de webhook entrante.

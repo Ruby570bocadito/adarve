@@ -19,6 +19,11 @@ type fakeFirewall struct {
 }
 
 func (*fakeFirewall) Type() string { return "firewall.remote_address" }
+func (f *fakeFirewall) get(rule string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.remote[rule]
+}
 func (f *fakeFirewall) Capture(_ context.Context, p probes.Params) (remediate.State, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -74,21 +79,21 @@ func TestSurfaceFixRules(t *testing.T) {
 	}
 }
 
-// Una regla que abre puertos de dos hallazgos (hydra en el puerto de SSDP y
+// Una regla que abre puertos de dos hallazgos (biblioteca en el puerto de SSDP y
 // en los suyos) se limita una sola vez, con el primero.
 func TestSurfaceFixSharedRules(t *testing.T) {
-	hydraUDP := "UDP Query User{4916}C:\\hydra-python-rpc.exe"
+	bibliotecaUDP := "UDP Query User{4916}C:\\biblioteca-rpc.exe"
 	rep := &surface.Report{Findings: []surface.Finding{
-		{ID: "SURF-PORT-1900", Severity: rule.SevMedium, FirewallRules: []string{hydraUDP}},
+		{ID: "SURF-PORT-1900", Severity: rule.SevMedium, FirewallRules: []string{bibliotecaUDP}},
 		{ID: "SURF-SUNSHINE", Severity: rule.SevMedium, FirewallRules: []string{"{SUNSHINE}"}},
-		{ID: "SURF-APPS-OPEN", Severity: rule.SevLow, FirewallRules: []string{"TCP Query User{45D8}C:\\hydra-python-rpc.exe", hydraUDP}},
-		{ID: "SURF-FOO", Severity: rule.SevLow, FirewallRules: []string{hydraUDP}},
+		{ID: "SURF-APPS-OPEN", Severity: rule.SevLow, FirewallRules: []string{"TCP Query User{45D8}C:\\biblioteca-rpc.exe", bibliotecaUDP}},
+		{ID: "SURF-FOO", Severity: rule.SevLow, FirewallRules: []string{bibliotecaUDP}},
 	}}
 	rules, _ := surfaceFixRules(rep, nil)
 	if len(rules) != 4 {
 		t.Fatalf("reglas: %d", len(rules))
 	}
-	if n := len(rules[2].Remediation.Actions); n != 1 || rules[2].Remediation.Actions[0].Params["rule"] != "TCP Query User{45D8}C:\\hydra-python-rpc.exe" {
+	if n := len(rules[2].Remediation.Actions); n != 1 || rules[2].Remediation.Actions[0].Params["rule"] != "TCP Query User{45D8}C:\\biblioteca-rpc.exe" {
 		t.Errorf("SURF-APPS-OPEN solo limita la regla TCP: %+v", rules[2].Remediation.Actions)
 	}
 	if len(rules[3].Remediation.Actions) != 0 || rules[3].Remediation.Summary != "sus reglas ya se limitan con SURF-PORT-1900" {

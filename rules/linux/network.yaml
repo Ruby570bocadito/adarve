@@ -1,4 +1,7 @@
-# Parámetros de red del kernel (sysctl).
+# Parámetros de red del kernel (sysctl). Una clave con «*» (conf.*) es ese
+# parámetro en todas las interfaces, las de ahora y las que se creen: se
+# comprueba el valor que aplica el kernel, que combina conf/all con el de cada
+# una.
 id: LNX-NET-001
 title: Reenvío de paquetes IP deshabilitado
 description: El equipo no debe enrutar paquetes entre interfaces (net.ipv4.ip_forward = 0) salvo que sea un router.
@@ -24,10 +27,21 @@ check:
       expected: 0
       on_missing: na
 remediation:
-  summary: Deshabilitar el reenvío IPv4/IPv6 si el equipo no es un router.
+  summary: Deshabilitar el reenvío IPv4/IPv6 si el equipo no es un router, sin que vuelva a aceptar redirecciones ICMP.
   commands: |
-    printf 'net.ipv4.ip_forward = 0\nnet.ipv6.conf.all.forwarding = 0\n' > /etc/sysctl.d/60-adarve-forward.conf
+    cat >> /etc/sysctl.d/99-zz-adarve.conf <<'CONF'
+    net.ipv4.ip_forward = 0
+    net.ipv6.conf.all.forwarding = 0
+    net.ipv4.conf.all.accept_redirects = 0
+    net.ipv4.conf.default.accept_redirects = 0
+    net.ipv4.conf.*.accept_redirects = 0
+    net.ipv6.conf.all.accept_redirects = 0
+    net.ipv6.conf.default.accept_redirects = 0
+    net.ipv6.conf.*.accept_redirects = 0
+    CONF
     sysctl --system
+    # Las interfaces que ya existen conservan su valor:
+    for f in /proc/sys/net/ipv[46]/conf/*/accept_redirects; do echo 0 > "$f"; done
   breaking_risk: medium
   actions:
     - type: sysctl.set
@@ -37,11 +51,19 @@ remediation:
       key: net.ipv6.conf.all.forwarding
       value: 0
       optional: true
+    # Al dejar de ser router, el kernel vuelve a aceptar redirecciones ICMP.
+    - type: sysctl.set
+      key: net.ipv4.conf.*.accept_redirects
+      value: 0
+    - type: sysctl.set
+      key: net.ipv6.conf.*.accept_redirects
+      value: 0
+      optional: true
 impact: Los hosts de Docker, Kubernetes, VPN o routers NECESITAN el reenvío activado; crea una excepción para ellos.
 ---
 id: LNX-NET-002
 title: No aceptar redirecciones ICMP
-description: El kernel no debe aceptar redirecciones ICMP (accept_redirects = 0) en IPv4 ni IPv6.
+description: Ninguna interfaz debe aceptar redirecciones ICMP (accept_redirects = 0), en IPv4 ni en IPv6.
 rationale: Un atacante en la red local puede usar redirecciones ICMP para desviar el tráfico a través de su equipo (MitM).
 category: Red
 severity: medium
@@ -52,40 +74,35 @@ references:
   mitre_techniques: [T1557]
 check:
   all:
-    - {label: ipv4 all, probe: sysctl, key: net.ipv4.conf.all.accept_redirects, op: eq, expected: 0}
-    - {label: ipv4 default, probe: sysctl, key: net.ipv4.conf.default.accept_redirects, op: eq, expected: 0}
-    - {label: ipv6 all, probe: sysctl, key: net.ipv6.conf.all.accept_redirects, op: eq, expected: 0, on_missing: na}
-    - {label: ipv6 default, probe: sysctl, key: net.ipv6.conf.default.accept_redirects, op: eq, expected: 0, on_missing: na}
+    - {label: IPv4, probe: sysctl, key: net.ipv4.conf.*.accept_redirects, op: eq, expected: 0}
+    - {label: IPv6, probe: sysctl, key: net.ipv6.conf.*.accept_redirects, op: eq, expected: 0, on_missing: na}
 remediation:
-  summary: Fijar accept_redirects = 0 en all y default para IPv4 e IPv6.
+  summary: Fijar accept_redirects = 0 en todas las interfaces, en IPv4 y en IPv6.
   commands: |
-    cat > /etc/sysctl.d/60-adarve-redirects.conf <<'CONF'
+    cat >> /etc/sysctl.d/99-zz-adarve.conf <<'CONF'
     net.ipv4.conf.all.accept_redirects = 0
     net.ipv4.conf.default.accept_redirects = 0
+    net.ipv4.conf.*.accept_redirects = 0
     net.ipv6.conf.all.accept_redirects = 0
     net.ipv6.conf.default.accept_redirects = 0
+    net.ipv6.conf.*.accept_redirects = 0
     CONF
     sysctl --system
+    # Las interfaces que ya existen conservan su valor:
+    for f in /proc/sys/net/ipv[46]/conf/*/accept_redirects; do echo 0 > "$f"; done
   breaking_risk: none
   actions:
     - type: sysctl.set
-      key: net.ipv4.conf.all.accept_redirects
+      key: net.ipv4.conf.*.accept_redirects
       value: 0
     - type: sysctl.set
-      key: net.ipv4.conf.default.accept_redirects
-      value: 0
-    - type: sysctl.set
-      key: net.ipv6.conf.all.accept_redirects
-      value: 0
-      optional: true
-    - type: sysctl.set
-      key: net.ipv6.conf.default.accept_redirects
+      key: net.ipv6.conf.*.accept_redirects
       value: 0
       optional: true
 ---
 id: LNX-NET-003
 title: No enviar redirecciones ICMP
-description: El equipo no debe enviar redirecciones ICMP (send_redirects = 0).
+description: Ninguna interfaz debe enviar redirecciones ICMP (send_redirects = 0). Basta con que lo permita conf/all o la propia interfaz para que se envíen.
 rationale: Solo los routers necesitan enviar redirecciones; en un servidor pueden facilitar la manipulación de rutas.
 category: Red
 severity: medium
@@ -93,22 +110,22 @@ platforms: [linux]
 profiles: [linux-server-l1]
 references:
   nist: [SC-7]
-check:
-  all:
-    - {label: all, probe: sysctl, key: net.ipv4.conf.all.send_redirects, op: eq, expected: 0}
-    - {label: default, probe: sysctl, key: net.ipv4.conf.default.send_redirects, op: eq, expected: 0}
+check: {probe: sysctl, key: net.ipv4.conf.*.send_redirects, op: eq, expected: 0}
 remediation:
-  summary: Fijar send_redirects = 0.
+  summary: Fijar send_redirects = 0 en todas las interfaces.
   commands: |
-    printf 'net.ipv4.conf.all.send_redirects = 0\nnet.ipv4.conf.default.send_redirects = 0\n' > /etc/sysctl.d/60-adarve-sendredirects.conf
+    cat >> /etc/sysctl.d/99-zz-adarve.conf <<'CONF'
+    net.ipv4.conf.all.send_redirects = 0
+    net.ipv4.conf.default.send_redirects = 0
+    net.ipv4.conf.*.send_redirects = 0
+    CONF
     sysctl --system
+    # Las interfaces que ya existen conservan su valor:
+    for f in /proc/sys/net/ipv4/conf/*/send_redirects; do echo 0 > "$f"; done
   breaking_risk: none
   actions:
     - type: sysctl.set
-      key: net.ipv4.conf.all.send_redirects
-      value: 0
-    - type: sysctl.set
-      key: net.ipv4.conf.default.send_redirects
+      key: net.ipv4.conf.*.send_redirects
       value: 0
 ---
 id: LNX-NET-004
@@ -148,7 +165,7 @@ remediation:
 ---
 id: LNX-NET-005
 title: Filtro de ruta inversa (anti-spoofing)
-description: El filtro de ruta inversa estricto (rp_filter = 1) debe estar activo.
+description: El filtro de ruta inversa estricto (rp_filter = 1) debe estar activo en todas las interfaces. El kernel aplica el mayor de conf/all y el de la interfaz, así que un 2 (laxo, el valor de systemd) gana a un 1.
 rationale: Descarta paquetes con direcciones de origen falsificadas que no podrían llegar por esa interfaz.
 category: Red
 severity: medium
@@ -156,25 +173,25 @@ platforms: [linux]
 profiles: [linux-server-l1]
 references:
   nist: [SC-7]
-check:
-  all:
-    - {label: all, probe: sysctl, key: net.ipv4.conf.all.rp_filter, op: eq, expected: 1}
-    - {label: default, probe: sysctl, key: net.ipv4.conf.default.rp_filter, op: eq, expected: 1}
+check: {probe: sysctl, key: net.ipv4.conf.*.rp_filter, op: eq, expected: 1}
 remediation:
-  summary: Fijar rp_filter = 1.
+  summary: Fijar rp_filter = 1 en todas las interfaces.
   commands: |
-    printf 'net.ipv4.conf.all.rp_filter = 1\nnet.ipv4.conf.default.rp_filter = 1\n' > /etc/sysctl.d/60-adarve-rpfilter.conf
+    cat >> /etc/sysctl.d/99-zz-adarve.conf <<'CONF'
+    net.ipv4.conf.all.rp_filter = 1
+    net.ipv4.conf.default.rp_filter = 1
+    net.ipv4.conf.*.rp_filter = 1
+    CONF
     sysctl --system
+    # Las interfaces que ya existen conservan su valor:
+    for f in /proc/sys/net/ipv4/conf/*/rp_filter; do echo 1 > "$f"; done
   breaking_risk: medium
   # rp_filter estricto corta el tráfico con rutas asimétricas o varias
   # interfaces (incluida la sesión SSH): se aplica con dead-man switch.
   safety: remote-access
   actions:
     - type: sysctl.set
-      key: net.ipv4.conf.all.rp_filter
-      value: 1
-    - type: sysctl.set
-      key: net.ipv4.conf.default.rp_filter
+      key: net.ipv4.conf.*.rp_filter
       value: 1
 impact: En redes con enrutamiento asimétrico (varias interfaces o rutas) puede descartar tráfico legítimo; usa el modo 2 (loose) o una excepción.
 ---
@@ -217,7 +234,7 @@ check:
     - {label: all, probe: sysctl, key: net.ipv4.conf.all.log_martians, op: eq, expected: 1}
     - {label: default, probe: sysctl, key: net.ipv4.conf.default.log_martians, op: eq, expected: 1}
 remediation:
-  summary: Fijar log_martians = 1.
+  summary: Fijar log_martians = 1. Con ufw, también en /etc/ufw/sysctl.conf, que lo vuelve a poner a 0 en cada arranque.
   breaking_risk: none
   actions:
     - type: sysctl.set
@@ -254,7 +271,7 @@ remediation:
 ---
 id: LNX-NET-009
 title: No aceptar anuncios de router IPv6
-description: El equipo no debe autoconfigurarse con anuncios de router IPv6 (accept_ra = 0).
+description: El kernel no debe aceptar anuncios de router IPv6 en ninguna interfaz (accept_ra = 0). NetworkManager y systemd-networkd los atienden por su cuenta, y eso no se comprueba aquí (se ajusta con ipv6.method e IPv6AcceptRA).
 rationale: Un atacante local puede anunciarse como router IPv6 y capturar el tráfico (ataques SLAAC/RA).
 category: Red
 severity: medium
@@ -263,23 +280,16 @@ profiles: [linux-server-l2]
 references:
   nist: [SC-7]
   mitre_techniques: [T1557]
-check:
-  all:
-    - {label: all, probe: sysctl, key: net.ipv6.conf.all.accept_ra, op: eq, expected: 0, on_missing: na}
-    - {label: default, probe: sysctl, key: net.ipv6.conf.default.accept_ra, op: eq, expected: 0, on_missing: na}
+check: {probe: sysctl, key: net.ipv6.conf.*.accept_ra, op: eq, expected: 0, on_missing: na}
 remediation:
-  summary: Fijar accept_ra = 0 y configurar IPv6 de forma estática.
+  summary: Fijar accept_ra = 0 en todas las interfaces y configurar IPv6 de forma estática.
   breaking_risk: high
   # Sin RA, un equipo que se administra por IPv6 con SLAAC pierde la
   # conectividad (y la sesión SSH): se aplica con dead-man switch.
   safety: remote-access
   actions:
     - type: sysctl.set
-      key: net.ipv6.conf.all.accept_ra
-      value: 0
-      optional: true
-    - type: sysctl.set
-      key: net.ipv6.conf.default.accept_ra
+      key: net.ipv6.conf.*.accept_ra
       value: 0
       optional: true
 impact: En redes que dependen de SLAAC el equipo perderá la conectividad IPv6.

@@ -24,4 +24,4 @@ Especialmente relevante:
 - escalada de privilegios mediante los ficheros o directorios de Adarve;
 - resultados falsos "superado" que oculten una configuración insegura.
 
-Modelo de amenazas y controles: [docs/08-seguridad-de-la-plataforma.md](docs/08-seguridad-de-la-plataforma.md).
+Contra qué se protege Adarve y cómo: [Seguridad](docs/seguridad.md).

@@ -32,7 +32,7 @@ func loadExceptions() *exceptions.File {
 	}
 	f, err := exceptions.Load(exceptionsPath())
 	if err != nil && !(errors.Is(err, fs.ErrPermission) && !probes.Privileged()) {
-		fmt.Fprintln(os.Stderr, "aviso:", err)
+		warn(err.Error())
 	}
 	return f
 }
@@ -47,61 +47,60 @@ func evaluate(ctx context.Context, eng *engine.Engine, rules []*rule.Rule, info 
 
 func newExceptionsCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:     "exceptions",
+		Use:     "exceptions [orden]",
 		Aliases: []string{"exception", "excepciones"},
-		Short:   "Gestionar excepciones: controles fallidos aceptados con motivo y caducidad",
-		Long: `Una excepción acepta de forma documentada un control que falla: riesgo
-asumido, control compensatorio o incompatibilidad conocida. El control
-aparece como "excepción", no cuenta en la puntuación y "harden" no lo toca.
+		Short:   "Aceptar riesgos por escrito, con motivo y fecha",
+		Long: `Cuando un control falla y hay un buen motivo para no arreglarlo, se acepta con
+un motivo, un responsable y una fecha de caducidad, un año como mucho. Sin más,
+enumera las que hay.
 
-Cada excepción lleva un motivo, un responsable y una caducidad de como
-mucho un año. Al caducar, el control vuelve a contar como fallido y Adarve
-avisa en cada escaneo.
+Mientras vale, el control no cuenta en la puntuación y "adarve harden" no lo
+toca. Al caducar vuelve a fallar y Adarve lo avisa.
 
-Se guardan en exceptions.yaml, junto a config.yaml; solo un administrador
-puede modificarlas.`,
+Se guardan en exceptions.yaml, junto a config.yaml.`,
 		RunE: func(cmd *cobra.Command, _ []string) error { return listExceptions(false) },
 	}
 
 	var asJSON bool
 	list := &cobra.Command{
 		Use:   "list",
-		Short: "Listar las excepciones y su vigencia",
+		Short: "Ver las que hay y hasta cuándo valen",
 		RunE:  func(cmd *cobra.Command, _ []string) error { return listExceptions(asJSON) },
 	}
-	list.Flags().BoolVar(&asJSON, "json", false, "salida JSON")
+	list.Flags().BoolVar(&asJSON, "json", false, "en JSON")
 
 	var reason, expires, owner string
 	var hosts []string
 	add := &cobra.Command{
 		Use:   "add <ID>",
-		Short: "Añadir o renovar la excepción de un control",
-		Example: `  adarve exceptions add WIN-SYS-003 --reason "Equipo sin UEFI; se sustituye en enero" --expires 2027-01-31
-  adarve exceptions add LNX-FW-001 --reason "Filtrado en el cortafuegos perimetral (FW-02)" --expires 90d
-  adarve exceptions add WIN-RDP-001 --reason "Cliente RDP heredado del proveedor" --expires 6m --host SRV-ERP01`,
-		Args: cobra.ExactArgs(1),
+		Short: "Aceptar un control que falla, o renovar la excepción",
+		Example: `  adarve exceptions add LNX-FW-001 --expires 90d --reason "Filtra el perímetro"
+  adarve exceptions add WIN-RDP-001 --expires 2027-01-31 --host SRV-ERP01 \
+      --reason "Cliente RDP heredado del proveedor"`,
+		Args: argCount(1, 1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if reason == "" || expires == "" {
+				return errors.New("faltan --reason, el motivo, y --expires, hasta cuándo vale")
+			}
 			return addException(strings.ToUpper(args[0]), reason, expires, owner, hosts)
 		},
 	}
-	add.Flags().StringVarP(&reason, "reason", "r", "", "motivo de la excepción (obligatorio)")
-	add.Flags().StringVarP(&expires, "expires", "e", "", "caducidad: fecha AAAA-MM-DD o plazo 90d, 12w, 6m (obligatorio, máximo 1 año)")
-	add.Flags().StringVar(&owner, "owner", "", "responsable (por defecto, el usuario actual)")
-	add.Flags().StringSliceVar(&hosts, "host", nil, "limitar a estos equipos (por defecto, cualquiera que use este fichero)")
-	_ = add.MarkFlagRequired("reason")
-	_ = add.MarkFlagRequired("expires")
+	add.Flags().StringVarP(&reason, "reason", "r", "", "el `motivo`, de al menos 10 caracteres (obligatorio)")
+	add.Flags().StringVarP(&expires, "expires", "e", "", "`hasta` cuándo: una fecha, 2027-01-31, o un plazo, 90d, 12w, 6m, 1y (obligatorio)")
+	add.Flags().StringVar(&owner, "owner", "", "`quién` responde de ella (por defecto, tú)")
+	add.Flags().StringSliceVar(&hosts, "host", nil, "solo en estos `equipos`, separados por comas")
 
-	var rmHost string
+	var rmHosts []string
 	remove := &cobra.Command{
 		Use:     "remove <ID>",
 		Aliases: []string{"rm", "delete"},
-		Short:   "Eliminar la excepción de un control",
-		Args:    cobra.ExactArgs(1),
+		Short:   "Quitar las excepciones de un control",
+		Args:    argCount(1, 1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return removeException(strings.ToUpper(args[0]), rmHost)
+			return removeException(strings.ToUpper(args[0]), rmHosts)
 		},
 	}
-	remove.Flags().StringVar(&rmHost, "host", "", "eliminar solo la excepción de este equipo")
+	remove.Flags().StringSliceVar(&rmHosts, "host", nil, "solo la que se creó para estos `equipos`, separados por comas")
 
 	cmd.AddCommand(list, add, remove)
 	return cmd
@@ -114,22 +113,20 @@ func requireConfigWrite() error {
 	return fmt.Errorf("modificar excepciones requiere privilegios. %s", report.AdminHint(platform.Detect().Family))
 }
 
-func addException(id, reason, expires, owner string, hosts []string) error {
-	if err := requireConfigWrite(); err != nil {
-		return err
-	}
-	cat, err := loadCatalog(loadConfig())
+// newException valida una excepción sin guardarla.
+func newException(cfg config.Config, id, reason, expires, owner string, hosts []string) (exceptions.Entry, *rule.Rule, error) {
+	cat, err := loadCatalog(cfg)
 	if err != nil {
-		return err
+		return exceptions.Entry{}, nil, err
 	}
 	r := cat.Rule(id)
 	if r == nil {
-		return fmt.Errorf("no existe la regla %s", id)
+		return exceptions.Entry{}, nil, fmt.Errorf("no existe la regla %s", id)
 	}
 	now := time.Now()
 	exp, err := exceptions.ParseExpiry(expires, now)
 	if err != nil {
-		return err
+		return exceptions.Entry{}, nil, err
 	}
 	if owner == "" {
 		if u, err := user.Current(); err == nil {
@@ -140,38 +137,14 @@ func addException(id, reason, expires, owner string, hosts []string) error {
 		Rule: r.ID, Reason: strings.TrimSpace(reason), Owner: owner, Hosts: hosts,
 		Created: now.Format(exceptions.DateLayout), Expires: exp.Format(exceptions.DateLayout),
 	}
-	if err := e.Validate(); err != nil {
-		return err
+	if err := e.ValidateNew(now); err != nil {
+		return exceptions.Entry{}, nil, err
 	}
-	if !exp.After(now) {
-		return fmt.Errorf("la caducidad %s ya ha pasado", e.Expires)
-	}
-	path := exceptionsPath()
-	f, err := exceptions.Load(path)
-	if err != nil {
-		return err
-	}
-	replaced := f.Upsert(e)
-	if err := f.Save(path); err != nil {
-		return fmt.Errorf("no se pudo guardar %s: %w", path, err)
-	}
-	s := stdoutStyle()
-	verb := "añadida"
-	if replaced {
-		verb = "renovada"
-	}
-	fmt.Printf("\n  %s Excepción %s: %s %s\n", s.Green(report.Sym("✓")), verb, s.Cyan(r.ID), r.Title)
-	fmt.Printf("    %s %s\n", s.Dim("Motivo      "), e.Reason)
-	fmt.Printf("    %s %s\n", s.Dim("Responsable "), e.Owner)
-	fmt.Printf("    %s %s (%d días)\n", s.Dim("Caduca      "), e.Expires, e.DaysLeft(now))
-	if len(hosts) > 0 {
-		fmt.Printf("    %s %s\n", s.Dim("Equipos     "), strings.Join(hosts, ", "))
-	}
-	fmt.Printf("    %s\n\n", s.Dim(path))
-	return nil
+	return e, r, nil
 }
 
-func removeException(id, host string) error {
+// editExceptions cambia exceptions.yaml. Si fn da un error, no se guarda nada.
+func editExceptions(fn func(*exceptions.File) error) error {
 	if err := requireConfigWrite(); err != nil {
 		return err
 	}
@@ -180,19 +153,111 @@ func removeException(id, host string) error {
 	if err != nil {
 		return err
 	}
-	n := f.Remove(id, host)
-	if n == 0 {
-		return fmt.Errorf("no hay ninguna excepción para %s", id)
+	if err := fn(f); err != nil {
+		return err
 	}
 	if err := f.Save(path); err != nil {
+		return fmt.Errorf("no se pudo guardar %s: %w", path, err)
+	}
+	return nil
+}
+
+// saveException añade la excepción, o renueva la que ya había.
+func saveException(e exceptions.Entry) (renewed bool, err error) {
+	err = editExceptions(func(f *exceptions.File) error {
+		renewed = f.Upsert(e)
+		return nil
+	})
+	return renewed, err
+}
+
+// chooseExceptions son las de un control, o solo la que se creó para esos
+// equipos.
+func chooseExceptions(f *exceptions.File, id string, hosts []string) ([]exceptions.Entry, error) {
+	all := f.ForRule(id)
+	if len(all) == 0 {
+		return nil, fmt.Errorf("no hay ninguna excepción para %s", id)
+	}
+	if len(hosts) == 0 {
+		return all, nil
+	}
+	if out := f.Exact(id, hosts); len(out) > 0 {
+		return out, nil
+	}
+	var scopes []string
+	for _, e := range all {
+		scopes = append(scopes, "la de "+scopeText(e.Hosts))
+	}
+	return nil, fmt.Errorf("ninguna excepción de %s es solo para %s. Hay %s. Dale a --host sus mismos equipos o quítalas todas sin --host", id, scopeText(hosts), strings.Join(scopes, " y "))
+}
+
+// scopeText son los equipos para los que vale una excepción.
+func scopeText(hosts []string) string {
+	if len(hosts) == 0 {
+		return "todos los equipos"
+	}
+	return strings.Join(hosts, ", ")
+}
+
+// afterRemoval dice qué pasa con el control en este equipo después de quitar
+// unas excepciones: puede que lo cubra otra, o que no fueran de este equipo.
+func afterRemoval(f *exceptions.File, gone []exceptions.Entry, host string, now time.Time) string {
+	if e, expired := f.Find(gone[0].Rule, host, now); e != nil && !expired {
+		return ". Aquí sigue aceptado por otra excepción, hasta el " + e.Expires + "."
+	}
+	for _, e := range gone {
+		if e.AppliesTo(host) && !e.Expired(now) {
+			return ": el control vuelve a contar en la puntuación."
+		}
+	}
+	return "."
+}
+
+func addException(id, reason, expires, owner string, hosts []string) error {
+	if err := requireConfigWrite(); err != nil {
+		return err
+	}
+	e, r, err := newException(loadConfig(), id, reason, expires, owner, hosts)
+	if err != nil {
+		return err
+	}
+	renewed, err := saveException(e)
+	if err != nil {
 		return err
 	}
 	s := stdoutStyle()
-	what := "Excepción eliminada"
-	if n > 1 {
-		what = fmt.Sprintf("%d excepciones eliminadas", n)
+	verb := "añadida"
+	if renewed {
+		verb = "renovada"
 	}
-	fmt.Printf("\n  %s %s para %s: el control vuelve a contar en la puntuación.\n\n", s.Green(report.Sym("✓")), what, s.Cyan(id))
+	say("\n  %s Excepción %s: %s %s\n", s.Green(report.Sym("✓")), verb, s.Cyan(r.ID), r.Title)
+	fact(s, "    ", 11, "Motivo", report.Clean(e.Reason))
+	fact(s, "    ", 11, "Responsable", report.Clean(e.Owner))
+	fact(s, "    ", 11, "Caduca", fmt.Sprintf("%s (%s)", e.Expires, count(e.DaysLeft(time.Now()), "día", "días")))
+	if len(hosts) > 0 {
+		fact(s, "    ", 11, "Equipos", report.Clean(strings.Join(hosts, ", ")))
+	}
+	say("    %s\n\n", s.Dim(exceptionsPath()))
+	return nil
+}
+
+func removeException(id string, hosts []string) error {
+	var gone []exceptions.Entry
+	var after string
+	err := editExceptions(func(f *exceptions.File) (err error) {
+		if gone, err = chooseExceptions(f, id, hosts); err != nil {
+			return err
+		}
+		if err = f.Remove(gone); err == nil {
+			after = afterRemoval(f, gone, platform.Detect().Hostname, time.Now())
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s := stdoutStyle()
+	say("\n  %s %s de %s%s\n\n", s.Green(report.Sym("✓")), count(len(gone), "excepción quitada", "excepciones quitadas"), s.Cyan(id), after)
 	return nil
 }
 
@@ -202,7 +267,7 @@ func listExceptions(asJSON bool) error {
 		if errors.Is(err, fs.ErrPermission) && !probes.Privileged() {
 			return fmt.Errorf("sin privilegios no se pueden leer las excepciones: %s", report.AdminHint(platform.Detect().Family))
 		}
-		fmt.Fprintln(os.Stderr, "aviso:", err)
+		warn(err.Error())
 	}
 	now := time.Now()
 	if asJSON {
@@ -221,13 +286,13 @@ func listExceptions(asJSON bool) error {
 	}
 	s := stdoutStyle()
 	if len(f.Exceptions) == 0 {
-		fmt.Printf("\n  No hay excepciones. Para aceptar un control fallido:\n    %s\n\n",
-			s.Bold(`adarve exceptions add <ID> --reason "motivo" --expires 90d`))
+		say("\n  No hay excepciones. Para aceptar un control que falla:\n    %s\n\n",
+			s.Bold(report.Together(`adarve exceptions add <ID> --reason "motivo" --expires 90d`)))
 		return nil
 	}
 	cat, _ := loadCatalog(loadConfig())
 	tb := report.Table{Indent: "  "}
-	fmt.Println()
+	say("\n")
 	tb.Row(report.Styled("CONTROL", s.Bold), report.Styled("CADUCA", s.Bold), report.Styled("RESPONSABLE", s.Bold), report.Styled("EQUIPOS", s.Bold), report.Styled("MOTIVO", s.Bold))
 	expired := 0
 	for _, e := range f.Exceptions {
@@ -249,18 +314,11 @@ func listExceptions(asJSON bool) error {
 		}
 		tb.Row(id, when, e.Owner, hosts, e.Reason)
 	}
-	tb.Write(os.Stdout)
-	if len(f.Exceptions) == 1 {
-		fmt.Print("\n  1 excepción")
-	} else {
-		fmt.Printf("\n  %d excepciones", len(f.Exceptions))
+	tb.Write(stdout())
+	total := count(len(f.Exceptions), "excepción", "excepciones")
+	if expired > 0 {
+		total += " · " + s.Red(count(expired, "caducada (vuelve a contar como fallida)", "caducadas (vuelven a contar como fallidas)"))
 	}
-	switch {
-	case expired == 1:
-		fmt.Printf(" · %s", s.Red("1 caducada (vuelve a contar como fallida)"))
-	case expired > 1:
-		fmt.Printf(" · %s", s.Red(fmt.Sprintf("%d caducadas (vuelven a contar como fallidas)", expired)))
-	}
-	fmt.Printf("\n  %s\n\n", s.Dim(exceptionsPath()))
+	say("\n  %s\n  %s\n\n", total, s.Dim(exceptionsPath()))
 	return nil
 }

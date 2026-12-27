@@ -29,7 +29,9 @@ jobs:
           - { pkg: ./internal/surface, target: FuzzParseShares }
           - { pkg: ./internal/surface, target: FuzzParseLinuxAdmins }
           - { pkg: ./internal/surface, target: FuzzParseRegRule }
+          - { pkg: ./pkg/rule, target: FuzzLoadRule }
           - { pkg: ./internal/probes, target: FuzzParseSSHD }
+          - { pkg: ./internal/probes, target: FuzzParseSudoers }
           - { pkg: ./internal/probes, target: FuzzParseMountinfo }
           - { pkg: ./internal/probes, target: FuzzModprobe }
           - { pkg: ./internal/probes, target: FuzzParseSecpol }

@@ -1,6 +1,7 @@
 # Módulos del kernel que un servidor no necesita. Un módulo cumple si no
 # existe en el sistema o si está bloqueado (install /bin/false + blacklist)
-# y no está cargado.
+# y no está cargado. Uno compilado dentro del kernel no se puede bloquear: el
+# control falla y harden lo dice.
 id: LNX-MOD-001
 title: "Módulo deshabilitado: Sistema de ficheros cramfs"
 description: El módulo del kernel cramfs no debe poder cargarse.

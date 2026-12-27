@@ -1,0 +1,32 @@
+*, *::before, *::after { box-sizing: border-box; }
+html { font: 400 14px/1.5 var(--sans); color: var(--tinta); background: var(--mesa); -webkit-text-size-adjust: 100%; text-rendering: optimizeLegibility; }
+body { margin: 0; min-height: 100vh; }
+h1, h2, h3, h4, p, ul, ol, dl, dd, figure, pre, fieldset, table { margin: 0; padding: 0; border: 0; }
+ul, ol { list-style: none; }
+/* Los títulos de fila no: al tachar uno cambiaría de línea. */
+p { text-wrap: pretty; }
+h1 { font: 500 34px/1.12 var(--serif); letter-spacing: -.012em; text-wrap: balance; }
+h2 { font: 600 16px/1.3 var(--sans); letter-spacing: -.004em; }
+h3, h4 { font: 600 14px/1.4 var(--sans); }
+h1:focus, h2:focus, main:focus { outline: none; }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 3px; text-decoration-color: var(--linea); }
+a:hover { text-decoration-color: currentColor; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--tinta); outline-offset: 2px; border-radius: 3px; }
+::selection { background: var(--tinta); color: var(--papel); }
+code, pre { font-family: var(--mono); font-size: 12.5px; }
+hr { border: 0; margin: 0; height: 1px; background: var(--raya); }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.solo-movil { display: none; }
+.entera { white-space: nowrap; }
+.junto { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+.inicial { display: inline-block; }
+.inicial::first-letter { text-transform: uppercase; }
+.icono { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.nota { color: var(--gris); font-size: 13px; }
+.num { text-align: right; font-variant-numeric: tabular-nums lining-nums; }
+.ident { color: var(--gris); font-size: 12px; font-variant-numeric: tabular-nums lining-nums; white-space: nowrap; }
+.valor { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.valor b { font-weight: 500; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-delay: 0ms !important; transition-duration: .01ms !important; transition-delay: 0ms !important; } }

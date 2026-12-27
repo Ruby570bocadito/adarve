@@ -7,6 +7,8 @@ import (
 	"path"
 	"runtime"
 	"strings"
+
+	"github.com/Ruby570bocadito/adarve/pkg/rule"
 )
 
 // Info describe el equipo auditado.
@@ -65,10 +67,16 @@ func ParseOSRelease(text string) map[string]string {
 
 // containerSignals busca indicios de contenedor en /proc/1/cgroup (cgroup
 // v1: docker, kubepods…), /proc/1/environ (container=, que fijan podman,
-// systemd-nspawn y LXC) y el montaje de / en /proc/self/mountinfo: con
-// cgroup v2 y su propio espacio de cgroups, /proc/1/cgroup es solo "0::/",
-// pero la raíz sigue siendo un overlay del motor de contenedores.
-func containerSignals(cgroup, mountinfo, environ string) bool {
+// systemd-nspawn y LXC), /run/systemd/container (lo mismo, apuntado por el
+// systemd del contenedor donde lo puede leer cualquiera) y el montaje de / en
+// /proc/self/mountinfo: con cgroup v2 y su propio espacio de cgroups,
+// /proc/1/cgroup es solo "0::/", pero la raíz sigue siendo un overlay del
+// motor de contenedores.
+func containerSignals(cgroup, mountinfo, environ, systemd string) bool {
+	// systemd también llama contenedor a WSL, pero WSL 2 tiene su propio kernel.
+	if s := strings.TrimSpace(systemd); s != "" && s != "wsl" {
+		return true
+	}
 	for _, k := range []string{"docker", "kubepods", "containerd", "libpod"} {
 		if strings.Contains(cgroup, k) {
 			return true
@@ -93,10 +101,15 @@ func containerSignals(cgroup, mountinfo, environ string) bool {
 	return false
 }
 
-// graphicalTarget indica si el destino por defecto de systemd es
-// graphical.target, mirando el enlace del administrador y luego los de la
-// distribución.
+// graphicalTarget indica si el equipo arranca con un escritorio: tiene un
+// gestor de inicio de sesión activado y el destino por defecto de systemd es
+// graphical.target (el enlace del administrador o, si no hay, el de la
+// distribución). El destino solo no basta: Debian y Ubuntu lo traen así
+// también en los servidores sin entorno gráfico.
 func graphicalTarget(readlink func(string) (string, error)) bool {
+	if _, err := readlink("/etc/systemd/system/display-manager.service"); err != nil {
+		return false
+	}
 	for _, p := range []string{"/etc/systemd/system/default.target", "/usr/lib/systemd/system/default.target", "/lib/systemd/system/default.target"} {
 		if target, err := readlink(p); err == nil {
 			return strings.Contains(target, "graphical")
@@ -105,11 +118,30 @@ func graphicalTarget(readlink func(string) (string, error)) bool {
 	return false
 }
 
+// windowsFeatureTags son las etiquetas que no eligen perfil, solo qué partes
+// de una regla valen para este Windows: su compilación (windows-build-N) y si
+// su edición tiene licencia para Credential Guard (Pro y Home no la tienen).
+func windowsFeatureTags(build int, role, edition string) []string {
+	tags := rule.BuildTags(build)
+	licensed := role != "workstation"
+	for _, e := range []string{"Enterprise", "Education", "IoTEnterprise", "ServerRdsh"} { // ServerRdsh: Enterprise multisesión
+		licensed = licensed || strings.HasPrefix(edition, e)
+	}
+	if licensed {
+		tags = append(tags, "windows-credential-guard")
+	}
+	return tags
+}
+
 // Etiquetas de la implementación de sudo (campo requires de las reglas).
 const (
 	TagSudoClassic = "sudo-classic"
 	TagSudoRS      = "sudo-rs"
 )
+
+// TagContainer es la etiqueta de un contenedor: lo que es de la máquina que lo
+// ejecuta (la hora, el kernel) no se le pide a él.
+const TagContainer = "container"
 
 // sudoImpl clasifica el binario de sudo: TagSudoRS o TagSudoClassic.
 // resolved es su ruta ya resuelta y version, la primera línea de
@@ -125,8 +157,21 @@ func sudoImpl(resolved, version string) string {
 	return TagSudoClassic
 }
 
-// linuxTags calcula las etiquetas a partir de ID e ID_LIKE de os-release.
+// packageManager es la base de datos de paquetes de la distribución: "dpkg",
+// "rpm" o "" si no es de una familia conocida.
+func packageManager(tags []string) string {
+	for _, t := range tags {
+		switch t {
+		case "linux-debian", "linux-ubuntu":
+			return "dpkg"
+		case "linux-rhel", "linux-fedora", "linux-suse":
+			return "rpm"
+		}
+	}
+	return ""
+}
 
+// linuxTags calcula las etiquetas a partir de ID e ID_LIKE de os-release.
 func linuxTags(id, idLike string) []string {
 	var tags []string
 	add := func(t string) {

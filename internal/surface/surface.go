@@ -8,6 +8,7 @@ package surface
 import (
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,10 +64,12 @@ const (
 	SigUntrusted = "untrusted"  // firmado con un certificado sin confianza
 	SigPackage   = "package"    // Linux: lo instala un paquete
 	SigNoPackage = "unpackaged" // Linux: no es de ningún paquete
+	SigModified  = "modified"   // Linux: de un paquete, pero no coincide con su suma
 )
 
-// Port agrupa los sockets del mismo puerto, protocolo y proceso (IPv4, IPv6
-// o varias direcciones). Es lo que se muestra y lo que genera hallazgos.
+// Port agrupa los sockets del mismo puerto, protocolo y programa (IPv4, IPv6,
+// varias direcciones o varios procesos). Es lo que se muestra y lo que genera
+// hallazgos.
 type Port struct {
 	Proto     string   `json:"proto"`
 	Port      int      `json:"port"`
@@ -142,6 +145,14 @@ type Finding struct {
 	FirewallRules []string `json:"firewall_rules,omitempty"`
 }
 
+// remoteAccess son los hallazgos cuyo arreglo puede cortar el acceso remoto
+// al equipo: SSH, RDP, WinRM, VNC y Sunshine.
+var remoteAccess = []string{"SURF-PORT-22", "SURF-PORT-3389", "SURF-PORT-5985", "SURF-PORT-5986", "SURF-PORT-5900", "SURF-SUNSHINE"}
+
+// RemoteAccess indica si arreglarlo puede dejar fuera a quien entra por red:
+// "adarve surface fix" lo exige con --include-remote.
+func (f Finding) RemoteAccess() bool { return slices.Contains(remoteAccess, f.ID) }
+
 // Report es el resultado completo de "adarve surface".
 type Report struct {
 	Schema     string        `json:"schema"`
@@ -186,6 +197,14 @@ var groups = map[string]knownPort{
 	"sunshine": {service: "Sunshine/GameStream", sev: rule.SevMedium,
 		why: "Sunshine transmite el escritorio y recibe el teclado y el ratón de los clientes emparejados; su panel web (47990/tcp) gestiona el emparejamiento y la configuración. Una contraseña débil o un fallo dan el control del equipo.",
 		fix: "Si solo juegas en casa o a través de una VPN como Tailscale, limita sus reglas a la red local y no abras estos puertos en el router; protege el panel web con una contraseña robusta."},
+}
+
+// linuxFix es la solución en Linux de los hallazgos cuyo texto del catálogo
+// solo sirve en Windows (por puerto o por grupo).
+var linuxFix = map[string]string{
+	"netbios":  "Si no compartes ficheros con equipos muy antiguos, desactiva el servicio de nombres de Samba (systemctl disable --now nmbd; en Fedora y RHEL, nmb) y pon «disable netbios = yes» y «smb ports = 445» en smb.conf.",
+	"3389/tcp": "Limítalo a la red de gestión o a una VPN y exige TLS (security_layer=tls en /etc/xrdp/xrdp.ini).",
+	"5355/udp": "Desactiva LLMNR en systemd-resolved: LLMNR=no en /etc/systemd/resolved.conf y systemctl restart systemd-resolved.",
 }
 
 // ports es el catálogo de servicios cuyo riesgo depende de estar expuestos.
@@ -427,7 +446,7 @@ func Analyze(inv Inventory, host platform.Info, version string, now time.Time) *
 			openIDs[fmt.Sprintf("%d/%d", p.Port, p.PID)] = append(openIDs[fmt.Sprintf("%d/%d", p.Port, p.PID)], p.access.IDs...)
 		}
 		switch p.Signature {
-		case SigUnsigned, SigNoPackage, SigInvalid, SigUntrusted:
+		case SigUnsigned, SigNoPackage, SigInvalid, SigUntrusted, SigModified:
 			key := strings.ToLower(p.Path)
 			b := binIdx[key]
 			if b == nil {
@@ -463,6 +482,9 @@ func Analyze(inv Inventory, host platform.Info, version string, now time.Time) *
 		key, kk, id := subject, k, "SURF-PORT-"+strconv.Itoa(p.Port)
 		if k.group != "" {
 			key, kk, id = k.group, groups[k.group], "SURF-"+strings.ToUpper(k.group)
+		}
+		if fix, ok := linuxFix[key]; ok && host.OS == "linux" {
+			kk.fix = fix
 		}
 		a := found[key]
 		if a == nil {
@@ -544,7 +566,7 @@ func Analyze(inv Inventory, host platform.Info, version string, now time.Time) *
 		} else if a.system && !a.openSys && len(a.openApps) > 0 {
 			// Lo que queda abierto no es el servicio del catálogo, sino un
 			// programa que usa el mismo puerto.
-			f.Fix = fmt.Sprintf("Lo deja abierto a cualquiera %s, no el servicio de Windows: si no necesitas que acepte conexiones "+
+			f.Fix = fmt.Sprintf("Lo deja abierto a cualquiera %s, no el servicio del sistema: si no necesitas que acepte conexiones "+
 				"de otros equipos, limita su regla a la red local o desactívala. Sobre el servicio: %s", joinHuman(a.openApps), a.k.fix)
 		}
 		if !a.limited && len(a.ids) > 0 && !a.noIDs {
@@ -620,7 +642,7 @@ func Analyze(inv Inventory, host platform.Info, version string, now time.Time) *
 			shortList(ephApps, 4)))
 	}
 	rep.Findings = append(rep.Findings, binaryFindings(bins)...)
-	rep.Findings = append(rep.Findings, shareFindings(inv.Shares)...)
+	rep.Findings = append(rep.Findings, shareFindings(inv.Shares, host.Role == "dc")...)
 	if inv.Firewall != nil {
 		if rules := inv.Firewall.UserAllowAll(); len(rules) > 0 {
 			var names []string
@@ -700,20 +722,25 @@ func lower(s rule.Severity) rule.Severity {
 	return rule.SevInfo
 }
 
-// groupPorts une los sockets del mismo protocolo, puerto y proceso.
+// groupPorts une los sockets del mismo protocolo, puerto y programa: los
+// procesos de un navegador o de un servidor web cuentan como uno.
 func groupPorts(ls []Listener) []Port {
 	var out []Port
 	idx := map[string]int{}
 	for _, l := range ls {
-		key := fmt.Sprintf("%s|%d|%d|%s", l.Proto, l.Port, l.PID, l.Process)
-		i, ok := idx[key]
+		process := fmt.Sprintf("%s|%d|%d|%s", l.Proto, l.Port, l.PID, l.Process)
+		program := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%v", l.Proto, l.Port, l.Process, l.Path, l.User, l.UserSID, l.Services)
+		i, ok := idx[process]
+		if !ok && l.Process != "" {
+			i, ok = idx[program]
+		}
 		if !ok {
 			i = len(out)
-			idx[key] = i
 			out = append(out, Port{Proto: l.Proto, Port: l.Port, Scope: l.Scope, PID: l.PID, Process: l.Process,
 				Services: l.Services, Ephemeral: l.Ephemeral, User: l.User, UserSID: l.UserSID,
 				Path: l.Path, Signature: l.Signature, Signer: l.Signer})
 		}
+		idx[process], idx[program] = i, i
 		p := &out[i]
 		p.Addresses = appendOnce(p.Addresses, l.Address)
 		if l.Scope == ScopeNetwork {
@@ -737,32 +764,51 @@ func groupPorts(ls []Listener) []Port {
 }
 
 // SIDs de grupos amplios: compartir con ellos es compartir con casi todos.
-var broadSIDs = map[string]string{
-	"S-1-1-0":      "Todos (Everyone)",
-	"S-1-5-7":      "Anónimo",
-	"S-1-5-11":     "Usuarios autenticados",
-	"S-1-5-32-545": "Usuarios",
-	"S-1-5-32-546": "Invitados",
+// who dice a quién incluye cada uno.
+var broadSIDs = map[string]struct{ name, who string }{
+	"S-1-1-0":      {"Todos (Everyone)", "cualquier cuenta, también la de invitado si está activada,"},
+	"S-1-5-7":      {"Anónimo", "cualquiera que llegue por la red, sin cuenta ni contraseña,"},
+	"S-1-5-11":     {"Usuarios autenticados", "cualquier cuenta del equipo o de su dominio"},
+	"S-1-5-32-545": {"Usuarios", "cualquier usuario del equipo o de su dominio"},
+	"S-1-5-32-546": {"Invitados", "la cuenta de invitado, que no pide contraseña,"},
 }
 
-func shareFindings(shares []Share) []Finding {
+// defaultAccess indica si es un permiso que trae Windows y hace falta. En un
+// controlador de dominio, todos leen de SYSVOL y NETLOGON las directivas de
+// grupo y los scripts de inicio de sesión: quitárselo rompe el dominio, y
+// quién escribe en SYSVOL lo deciden los permisos NTFS. De print$ se bajan
+// los controladores de las impresoras compartidas.
+func defaultAccess(share string, a ShareAccess, dc bool) bool {
+	read := a.Right == "Read" && (a.SID == "S-1-1-0" || a.SID == "S-1-5-11" || a.SID == "S-1-5-32-545")
+	switch strings.ToLower(share) {
+	case "print$":
+		return read
+	case "netlogon":
+		return dc && read
+	case "sysvol":
+		return dc && (read || a.SID == "S-1-5-11")
+	}
+	return false
+}
+
+func shareFindings(shares []Share, dc bool) []Finding {
 	var out []Finding
 	for _, s := range shares {
 		switch s.Kind {
 		case "smb":
 			for _, a := range s.Access {
-				who, broad := broadSIDs[a.SID]
-				if !broad || a.Deny {
+				group, broad := broadSIDs[a.SID]
+				if !broad || a.Deny || defaultAccess(s.Name, a, dc) {
 					continue
 				}
-				sev, what := rule.SevMedium, "lectura"
+				sev, what, can := rule.SevMedium, "lectura", "leer lo que contiene"
 				if a.Right == "Full" || a.Right == "Change" {
-					sev, what = rule.SevHigh, "escritura"
+					sev, what, can = rule.SevHigh, "escritura", "cambiar o borrar lo que contiene, y el ransomware cifra lo que puede escribir"
 				}
 				out = append(out, Finding{
 					ID: "SURF-SHARE-SMB", Severity: sev, Subject: `\\` + s.Name,
-					Title:  fmt.Sprintf("Recurso compartido %s con %s para %s", s.Name, what, who),
-					Detail: fmt.Sprintf("%s (%s) permite %s a %s: cualquier cuenta (o sesión anónima) puede acceder, y el ransomware cifra lo que puede escribir.", s.Name, s.Path, what, who),
+					Title:  fmt.Sprintf("Recurso compartido %s con %s para %s", s.Name, what, group.name),
+					Detail: fmt.Sprintf("Si los permisos NTFS de %s no lo limitan, %s puede %s.", s.Path, group.who, can),
 					Fix:    "Concede el permiso solo a los grupos que lo necesitan (Grant-SmbShareAccess / Revoke-SmbShareAccess) y revisa también los permisos NTFS.",
 				})
 			}
@@ -802,12 +848,14 @@ func shareFindings(shares []Share) []Finding {
 	return out
 }
 
-// dedupe elimina sockets repetidos (mismo proto, dirección y puerto).
+// dedupe elimina sockets repetidos: mismo protocolo, dirección, puerto y
+// proceso. Varios procesos pueden compartir un puerto UDP (mDNS), y cada
+// programa tiene sus propias reglas en el firewall.
 func dedupe(ls []Listener) []Listener {
 	seen := map[string]bool{}
 	out := ls[:0]
 	for _, l := range ls {
-		k := l.Proto + "|" + l.Address + "|" + strconv.Itoa(l.Port)
+		k := fmt.Sprintf("%s|%s|%d|%d", l.Proto, l.Address, l.Port, l.PID)
 		if seen[k] {
 			continue
 		}

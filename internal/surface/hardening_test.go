@@ -36,7 +36,7 @@ COMMIT
 		{"iptables: ssh permitido", ssh, FirewallOpen, "", "«INPUT #5»"},
 		{"iptables: resto por política", web, FirewallFiltered, "", "descarta por defecto"},
 	})
-	if r := iptRule(strings.Fields("-p tcp --syn -j ACCEPT"), "ip"); !r.flags || r.unknown || r.verdict != "accept" {
+	if r := iptRule(strings.Fields("-p tcp --syn -j ACCEPT"), "ip"); !r.some || r.unknown || r.verdict != "accept" {
 		t.Errorf("--syn: %+v", r)
 	}
 

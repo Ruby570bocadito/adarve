@@ -22,7 +22,7 @@ SRC="${1:?uso: deadman-linux.sh <binario de adarve>}"
 BIN=/usr/local/bin/adarve
 # MaxAuthTries <= 4: OpenSSH trae 6, así que en un runner recién creado falla.
 RULE=LNX-SSH-003
-DROPIN=/etc/ssh/sshd_config.d/00-bastion.conf
+DROPIN=/etc/ssh/sshd_config.d/00-adarve.conf
 SNAPSHOTS=/var/lib/adarve/snapshots
 T="$(mktemp -d)"
 step() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
@@ -98,7 +98,7 @@ step "1. Cambio de SSH con el dead-man switch, y la sesión se corta sin confirm
 harden_start
 check "harden pide confirmación para aplicar" wait_text "[s/N]"
 printf 's\n' >&3
-check "arma el dead-man switch como tarea del sistema" wait_text "armado como tarea del sistema"
+check "arma el dead-man switch como tarea del sistema" wait_text "lo deshace una tarea del sistema"
 check "aplica el cambio y pide confirmar el acceso" wait_text "Escribe confirmar"
 ID="$(latest_change)"
 check "el cambio $ID tiene su servicio" test -n "$ID"

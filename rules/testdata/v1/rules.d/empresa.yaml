@@ -82,3 +82,22 @@ remediation:
       name: NodeType
       value: 2
       value_type: DWORD
+---
+id: EMP-WIN-002
+title: Un valor distinto según la versión de Windows
+description: Cada comprobación y cada acción son para los equipos que cumplen su when.
+category: Sistema
+severity: low
+platforms: [windows]
+profiles: [empresa-windows]
+references: {}
+check:
+  any:
+    - {when: [windows-build-22621], probe: registry, path: 'HKLM\SOFTWARE\Empresa', name: Modo, op: eq, expected: 2}
+    - {when: ['!windows-build-22621'], probe: registry, path: 'HKLM\SOFTWARE\Empresa', name: Modo, op: eq, expected: 1}
+remediation:
+  summary: Fijar el modo que admite cada versión.
+  breaking_risk: low
+  actions:
+    - {type: registry.set, path: 'HKLM\SOFTWARE\Empresa', name: Modo, value: 2, when: [windows-build-22621]}
+    - {type: registry.set, path: 'HKLM\SOFTWARE\Empresa', name: Modo, value: 1, when: ['!windows-build-22621']}

@@ -13,16 +13,12 @@ var procGetOEMCP = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetOEMCP")
 func init() {
 	// Los ficheros (auditpol /backup, secedit) usan la página ANSI.
 	decodeLegacy = func(b []byte) string { return decodeCodePage(windows.GetACP(), b) }
-	// La salida de las herramientas de consola usa la página de la consola:
-	// la heredada si Adarve tiene una o, si no (tarea programada), la OEM,
-	// que es la que recibe la consola nueva del proceso hijo.
+	// La salida de las herramientas usa la página de su consola. Es nueva (ver
+	// Isolate), así que es la OEM, haga lo que haga la de Adarve (chcp 65001).
 	decodeOEM = func(b []byte) string { return decodeCodePage(consoleCP(), b) }
 }
 
 func consoleCP() uint32 {
-	if cp, err := windows.GetConsoleOutputCP(); err == nil && cp != 0 {
-		return cp
-	}
 	if procGetOEMCP.Find() == nil {
 		if cp, _, _ := procGetOEMCP.Call(); cp != 0 {
 			return uint32(cp) // #nosec G115 -- una página de códigos cabe en 32 bits

@@ -1,6 +1,6 @@
 # ADR-0006 · Informe HTML autocontenido como primera UI
 
-**Estado:** aceptada · **Fecha:** 2026-10
+**Estado:** aceptada · **Fecha:** 2026-10 · Desde el [ADR-0014](0014-informes-sin-javascript.md), el informe se escribe en Go y ya no lleva el JSON dentro.
 
 ## Contexto
 Se quiere una interfaz cuidada desde el principio, pero la consola web de flota (React + servidor) llegará en la fase 3.

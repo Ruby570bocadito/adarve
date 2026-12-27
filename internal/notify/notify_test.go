@@ -13,14 +13,14 @@ import (
 )
 
 func sample() Event {
-	return Event{Host: "Rby", Time: time.Date(2026, 10, 17, 7, 0, 0, 0, time.UTC), Level: LevelWarning,
-		Title:     "Adarve · Rby: la postura o la exposición han empeorado",
-		Lines:     []string{"Postura 78/100 · exposición 53/100", "Cambios que aumentan la exposición (1):", "· 8766/tcp (AutoClaw.exe) escucha en la red: abierto a cualquiera"},
-		ScanScore: 78, SurfaceScore: 53, NewExposure: []string{"8766/tcp (AutoClaw.exe) escucha en la red: abierto a cualquiera"}}
+	return Event{Host: "PC-ANA", Time: time.Date(2026, 10, 17, 7, 0, 0, 0, time.UTC), Level: LevelWarning,
+		Title:     "Adarve · PC-ANA: la postura o la exposición han empeorado",
+		Lines:     []string{"Postura 78/100 · exposición 53/100", "Cambios que aumentan la exposición (1):", "· 8766/tcp (Escaner.exe) escucha en la red: abierto a cualquiera"},
+		ScanScore: 78, SurfaceScore: 53, NewExposure: []string{"8766/tcp (Escaner.exe) escucha en la red: abierto a cualquiera"}}
 }
 
 func TestValidateURL(t *testing.T) {
-	for _, ok := range []string{"https://ntfy.sh/adarve-rby-1234", "https://hooks.slack.com/services/T/B/X", "http://127.0.0.1:8080/x",
+	for _, ok := range []string{"https://ntfy.sh/adarve-pc-ana-1234", "https://hooks.slack.com/services/T/B/X", "http://127.0.0.1:8080/x",
 		"http://192.168.1.10/ntfy/topic", "http://localhost/hook"} {
 		if _, err := ValidateURL(ok); err != nil {
 			t.Errorf("%s: %v", ok, err)
@@ -45,7 +45,7 @@ func TestRedactAndFormat(t *testing.T) {
 		"https://discord.com/channels/1":                                 FormatJSON,
 		"https://contoso.webhook.office.com/webhookb2/x":                 FormatTeams,
 		"https://prod-12.westeurope.logic.azure.com:443/workflows/x":     FormatTeams,
-		"https://ntfy.sh/adarve-rby":                                     FormatNtfy,
+		"https://ntfy.sh/adarve-pc-ana":                                  FormatNtfy,
 		"https://ntfy.example.org/alerts":                                FormatNtfy,
 		"https://example.org/hooks/adarve":                               FormatJSON,
 		"https://default123.environment.api.powerplatform.com/workflows": FormatTeams,
@@ -78,7 +78,7 @@ func TestWebhookFormats(t *testing.T) {
 	srv, last, body := capture(t, http.StatusOK)
 
 	// ntfy: publicación JSON al servidor raíz con el tema en el cuerpo.
-	if err := Webhook(context.Background(), srv.URL+"/ntfy/adarve-rby", FormatNtfy, "adarve/test", ev); err != nil {
+	if err := Webhook(context.Background(), srv.URL+"/ntfy/adarve-pc-ana", FormatNtfy, "adarve/test", ev); err != nil {
 		t.Fatal(err)
 	}
 	var n struct {
@@ -86,8 +86,8 @@ func TestWebhookFormats(t *testing.T) {
 		Priority              int
 		Tags                  []string
 	}
-	if err := json.Unmarshal(*body, &n); err != nil || last.URL.Path != "/ntfy/" || n.Topic != "adarve-rby" || n.Title != ev.Title ||
-		n.Priority != 4 || n.Tags[0] != "warning" || !strings.Contains(n.Message, "AutoClaw") {
+	if err := json.Unmarshal(*body, &n); err != nil || last.URL.Path != "/ntfy/" || n.Topic != "adarve-pc-ana" || n.Title != ev.Title ||
+		n.Priority != 4 || n.Tags[0] != "warning" || !strings.Contains(n.Message, "Escaner") {
 		t.Errorf("ntfy: %s %s %+v", last.URL.Path, *body, n)
 	}
 	if last.Header.Get("User-Agent") != "adarve/test" || last.Method != http.MethodPost {
@@ -102,8 +102,22 @@ func TestWebhookFormats(t *testing.T) {
 		t.Fatal(err)
 	}
 	var s struct{ Text string }
-	if json.Unmarshal(*body, &s); !strings.HasPrefix(s.Text, "*Adarve · Rby") {
+	if json.Unmarshal(*body, &s); !strings.HasPrefix(s.Text, "*Adarve · PC-ANA") {
 		t.Errorf("slack: %s", *body)
+	}
+	mention := ev
+	mention.Lines = []string{"· 8766/tcp (<!channel> @everyone) escucha en la red"}
+	if err := Webhook(context.Background(), srv.URL+"/slack", FormatSlack, "ua", mention); err != nil {
+		t.Fatal(err)
+	}
+	if json.Unmarshal(*body, &s); strings.Contains(s.Text, "<!channel>") || !strings.Contains(s.Text, "(&lt;!channel&gt; @everyone)") {
+		t.Errorf("slack: el nombre de un programa puede llamar a todo el canal: %s", s.Text)
+	}
+	if err := Webhook(context.Background(), srv.URL+"/discord", FormatDiscord, "ua", mention); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(*body), `"allowed_mentions":{"parse":[]}`) {
+		t.Errorf("discord: el nombre de un programa puede llamar a todo el canal: %s", *body)
 	}
 	long := ev
 	long.Lines = []string{strings.Repeat("ñ", 2000)}
@@ -128,7 +142,7 @@ func TestWebhookFormats(t *testing.T) {
 		t.Fatal(err)
 	}
 	var j Event
-	if err := json.Unmarshal(*body, &j); err != nil || j.Schema != Schema || j.Host != "Rby" || j.SurfaceScore != 53 || len(j.NewExposure) != 1 {
+	if err := json.Unmarshal(*body, &j); err != nil || j.Schema != Schema || j.Host != "PC-ANA" || j.SurfaceScore != 53 || len(j.NewExposure) != 1 {
 		t.Errorf("json: %s", *body)
 	}
 	if err := Webhook(context.Background(), srv.URL+"/x", "telegram", "ua", ev); err == nil || !strings.Contains(err.Error(), "desconocido") {

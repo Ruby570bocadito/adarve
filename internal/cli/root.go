@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -46,64 +47,128 @@ func Execute() int {
 		var ee *ExitError
 		if errors.As(err, &ee) {
 			if ee.Msg != "" {
-				fmt.Fprintln(os.Stderr, ee.Msg)
+				sayErr("%s\n", ee.Msg)
 			}
 			return ee.Code
 		}
-		fmt.Fprintln(os.Stderr, "error:", err)
+		sayErr("error: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
 func newRoot() *cobra.Command {
+	cobra.EnableCommandSorting = false // en la ayuda, primero lo que más se usa
 	root := &cobra.Command{
-		Use:   "adarve",
-		Short: "Adarve · auditoría y hardening para Windows, Windows Server y Linux",
-		Long: `Adarve evalúa la configuración de seguridad del equipo frente a perfiles de
-hardening (CIS, STIG, baselines de Microsoft), calcula una puntuación de postura
-y genera informes con evidencias y pasos de remediación.
+		Use:   "adarve <orden>",
+		Short: "Revisar y reparar la seguridad de un equipo con Windows o Linux",
+		Long: `Adarve lee cómo está configurado un equipo con Windows, Windows Server o Linux,
+dice qué falla y por qué importa, y puede repararlo dejando siempre la vuelta
+atrás preparada.
 
-Adarve solo LEE la configuración del sistema: "scan" nunca modifica nada.
+Para empezar:
+  adarve info             qué equipo es y qué perfil le toca
+  adarve scan --open      una ronda, con el informe en el navegador
+  adarve harden           qué repararía; no cambia nada
+  adarve harden --apply   repararlo
+  adarve rollback         dejarlo como estaba
+  adarve ui               todo lo anterior, en el navegador
 
-Primeros pasos:
-  adarve info                      qué plataforma y perfil se han detectado
-  adarve scan                      auditar con el perfil por defecto
-  adarve scan --save --open        guardar el informe HTML y abrirlo
-  adarve rules show LNX-SSH-001    detalle de un control`,
+Ejecútalo como administrador (Windows) o con sudo (Linux): sin privilegios hay
+datos que el sistema no enseña.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       version.Version,
 	}
 	root.SetVersionTemplate(version.String() + "\n")
-	root.PersistentFlags().BoolVar(&gf.noColor, "no-color", false, "desactivar colores")
-	root.PersistentFlags().StringSliceVar(&gf.rulesDir, "rules-dir", nil, "directorios adicionales de reglas (*.yaml)")
-	root.PersistentFlags().BoolVar(&gf.trustEnv, "trust-env", false, "con privilegios, usar igualmente ADARVE_HOME, ADARVE_RELEASES_URL y ADARVE_REPO (desarrollo y laboratorios)")
+	root.PersistentFlags().StringSliceVar(&gf.rulesDir, "rules-dir", nil, "añadir reglas propias de esta `carpeta` (se puede repetir)")
+	root.PersistentFlags().BoolVar(&gf.noColor, "no-color", false, "sin colores")
+	root.PersistentFlags().BoolVar(&gf.trustEnv, "trust-env", false, "con privilegios, tener en cuenta las variables ADARVE_*")
 	root.PersistentPreRun = func(cmd *cobra.Command, _ []string) { dropUntrustedEnv(cmd) }
-	root.AddCommand(newScanCmd(), newHardenCmd(), newRollbackCmd(), newHistoryCmd(), newDeadmanCmd(), newExceptionsCmd(), newSurfaceCmd(), newScheduleCmd(), newUICmd(), newInfoCmd(), newRulesCmd(), newProfilesCmd(), newUpdateCmd(), newInitCmd(), newVersionCmd())
+	root.AddCommand(newScanCmd(), newHardenCmd(), newRollbackCmd(), newHistoryCmd(), newExceptionsCmd(), newSurfaceCmd(), newScheduleCmd(), newUICmd(),
+		newRulesCmd(), newProfilesCmd(), newInfoCmd(), newUpdateCmd(), newInitCmd(), newVersionCmd(), newDeadmanCmd())
 	root.CompletionOptions.HiddenDefaultCmd = true
+	strictArgs(root)
+	localize(root)
 	return root
 }
 
-// loadConfig lee config.yaml y avisa de los problemas reales. Sin
-// privilegios el fichero no se puede leer (en Windows la carpeta es solo
-// para administradores): se usan los valores por defecto sin avisar.
+// loadConfig lee config.yaml. Si está mal, avisa y sigue con los valores por
+// defecto: vale para mirar, no para cambiar el equipo ni para la ronda diaria
+// (ver readConfig).
+func loadConfig() config.Config {
+	cfg, err := readConfig()
+	if err != nil {
+		warn(err.Error())
+	}
+	return cfg
+}
+
+// readConfig lee config.yaml y devuelve el error si está mal, junto con los
+// valores por defecto. Sin privilegios el fichero no se puede leer (en Windows
+// la carpeta es solo para administradores): se usan esos valores sin avisar.
 //
 // Con privilegios, si otro usuario puede modificar la carpeta de
 // configuración o config.yaml, no se usa: podría apuntar las
 // actualizaciones a un espejo suyo o añadir reglas. Se avisa y se usan los
 // valores por defecto ("adarve init" restablece los permisos).
-func loadConfig() config.Config {
+func readConfig() (config.Config, error) {
 	if !configTrusted() {
 		c := config.Default()
 		c.Rules.ExtraDirs = nil // rules.d tampoco es fiable
-		return c
+		return c, nil
 	}
 	cfg, err := config.Load()
-	if err != nil && !(errors.Is(err, fs.ErrPermission) && !probes.Privileged()) {
-		fmt.Fprintln(os.Stderr, "aviso:", err)
+	if errors.Is(err, fs.ErrPermission) && !probes.Privileged() {
+		err = nil
 	}
-	return cfg
+	for _, w := range cfg.Warnings {
+		warn(w)
+	}
+	check := config.CheckRuleDir
+	if !checksTrust() {
+		check = func(string) error { return nil }
+	}
+	cfg.Rules.ExtraDirs = usableRuleDirs(cfg.Rules.ExtraDirs, check)
+	return cfg, err
+}
+
+// brokenConfig explica por qué no se sigue con los valores por defecto.
+func brokenConfig(err error) error {
+	return fmt.Errorf("%w. Corrígelo antes: con la configuración por defecto se usaría otro perfil y faltarían las reglas propias", err)
+}
+
+// usableRuleDirs quita de las carpetas de reglas propias las que no se pueden
+// usar, y avisa: sin decir nada, sus controles dejarían de evaluarse sin que
+// nadie lo notara. check comprueba que solo las cambie un administrador: una
+// regla puede llevar cambios que harden aplica con todos los privilegios.
+func usableRuleDirs(dirs []string, check func(string) error) []string {
+	var out []string
+	for _, d := range dirs {
+		if st, err := os.Stat(d); err != nil || !st.IsDir() {
+			// rules.d es opcional; una carpeta puesta a mano, no.
+			if d != filepath.Join(config.ConfigDir(), "rules.d") {
+				warn(d + " no es una carpeta de reglas o no se puede leer (rules.extra_dirs de config.yaml): sus reglas no se evalúan")
+			}
+			continue
+		}
+		if err := check(d); err != nil {
+			warn("no se usan las reglas de " + d + " porque un usuario sin privilegios podría cambiarlas: " + err.Error())
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+var warned sync.Map
+
+// warn avisa una sola vez de cada cosa: la consola vuelve a leer la
+// configuración y las reglas en cada petición.
+func warn(msg string) {
+	if _, dup := warned.LoadOrStore(msg, true); !dup {
+		sayErr("aviso: %s\n", msg)
+	}
 }
 
 var (
@@ -111,13 +176,19 @@ var (
 	trusted   = true
 )
 
+// checksTrust indica si hay que comprobar quién puede cambiar lo que lee
+// Adarve. Sin privilegios no aplica cambios y la carpeta de un usuario es suya.
+// Con ADARVE_HOME tampoco: con privilegios solo se conserva si se aceptó con
+// --trust-env (ver dropUntrustedEnv).
+func checksTrust() bool {
+	return probes.Privileged() && config.Env("HOME") == ""
+}
+
 // configTrusted indica si la configuración (config.yaml, exceptions.yaml,
-// rules.d) es fiable. Solo se comprueba con privilegios: sin ellos Adarve
-// no aplica cambios y la carpeta de un usuario es suya. Con --trust-env y
-// ADARVE_HOME (desarrollo) no se comprueba.
+// rules.d) es fiable (ver checksTrust).
 func configTrusted() bool {
 	trustOnce.Do(func() {
-		if !probes.Privileged() || (gf.trustEnv && config.Env("HOME") != "") {
+		if !checksTrust() {
 			return
 		}
 		probs := config.TrustProblems()
@@ -125,11 +196,11 @@ func configTrusted() bool {
 			return
 		}
 		trusted = false
-		fmt.Fprintln(os.Stderr, "aviso: se ignoran config.yaml, exceptions.yaml y las reglas propias porque un usuario sin privilegios podría haberlos modificado:")
+		sayErr("aviso: se ignoran config.yaml, exceptions.yaml y las reglas propias porque un usuario sin privilegios podría haberlos modificado:\n")
 		for _, p := range probs {
-			fmt.Fprintln(os.Stderr, "  ·", p.Err)
+			sayErr("  · %v\n", p.Err)
 		}
-		fmt.Fprintln(os.Stderr, "  Revisa su contenido y ejecuta \"adarve init\" para restablecer los permisos.")
+		sayErr("  Revisa su contenido y ejecuta \"adarve init\" para restablecer los permisos.\n")
 	})
 	return trusted
 }
@@ -154,9 +225,9 @@ func reportsDir(cfg config.Config) (dir string, user bool) {
 //     no heredan los permisos de %ProgramData%, donde cualquier usuario
 //     puede crear ficheros.
 //   - Si existen pero otro usuario puede modificarlas (las creó él antes,
-//     o las creó una versión anterior sin restringirlas), aparta los
-//     ficheros de configuración no fiables (*.no-confiable-<fecha>) y
-//     restablece los permisos.
+//     o las creó una versión anterior sin restringirlas), aparta la
+//     configuración, las instantáneas y los informes no fiables
+//     (*.no-confiable-<fecha>) y restablece los permisos.
 func ensureDataDirs() error {
 	for _, d := range []string{config.ConfigDir(), config.DataDir()} {
 		if _, err := os.Stat(d); errors.Is(err, fs.ErrNotExist) {
@@ -169,36 +240,35 @@ func ensureDataDirs() error {
 	return secureDataDirs()
 }
 
-// secureDataDirs aparta los ficheros de configuración no fiables y
-// restablece los permisos si otro usuario puede modificar las carpetas de
-// Adarve (ver ensureDataDirs).
+// secureDataDirs aparta lo que no es fiable y restablece los permisos si otro
+// usuario puede modificar las carpetas de Adarve (ver ensureDataDirs).
 func secureDataDirs() error {
-	if !probes.Privileged() || (gf.trustEnv && config.Env("HOME") != "") {
+	if !checksTrust() {
 		return nil
 	}
-	probs := config.TrustProblems()
+	probs := append(config.TrustProblems(), config.DataProblems()...)
 	if len(probs) == 0 {
 		return nil
 	}
-	fmt.Fprintln(os.Stderr, "aviso: las carpetas de Adarve tenían permisos inseguros:")
+	sayErr("aviso: las carpetas de Adarve tenían permisos inseguros:\n")
 	for _, p := range probs {
-		fmt.Fprintln(os.Stderr, "  ·", p.Err)
+		sayErr("  · %v\n", p.Err)
 		if p.Path == config.ConfigDir() || p.Path == config.DataDir() {
 			continue // se restringen abajo; su contenido no fiable se aparta aparte
 		}
 		if dst, err := config.Quarantine(p.Path); err != nil {
 			return err
 		} else {
-			fmt.Fprintf(os.Stderr, "    apartado en %s: revísalo antes de recuperarlo\n", dst)
+			sayErr("    apartado en %s: revísalo antes de recuperarlo\n", dst)
 		}
 	}
 	if _, err := config.Init(); err != nil {
 		return fmt.Errorf("no se pudieron restablecer los permisos de las carpetas de Adarve: %w", err)
 	}
-	if probs := config.TrustProblems(); len(probs) > 0 {
+	if probs := append(config.TrustProblems(), config.DataProblems()...); len(probs) > 0 {
 		return fmt.Errorf("las carpetas de Adarve siguen sin ser seguras: %v", probs[0].Err)
 	}
-	fmt.Fprintln(os.Stderr, "  Permisos restablecidos: solo los administradores pueden modificarlas.")
+	sayErr("  Permisos restablecidos: solo los administradores pueden modificarlas.\n")
 	return nil
 }
 
@@ -211,6 +281,11 @@ func loadCatalog(cfg config.Config) (*rule.Catalog, error) {
 	dirs := append([]string{}, cfg.Rules.ExtraDirs...)
 	dirs = append(dirs, gf.rulesDir...)
 	for _, d := range dirs {
+		// LoadDir no se queja de una carpeta que falta: con una errata en
+		// --rules-dir o en "rules lint" parecería que sus reglas están bien.
+		if st, err := os.Stat(d); err != nil || !st.IsDir() {
+			return nil, fmt.Errorf("%s no es una carpeta de reglas (o no se puede leer)", d)
+		}
 		if err := c.LoadDir(d); err != nil {
 			return nil, fmt.Errorf("reglas de %s: %w", d, err)
 		}
@@ -249,8 +324,12 @@ func stdoutStyle() report.Style { return report.NewStyle(os.Stdout, gf.noColor) 
 func stderrStyle() report.Style { return report.NewStyle(os.Stderr, gf.noColor) }
 
 // envOverrides son las variables que cambian de dónde lee Adarve su
-// configuración, sus datos o sus actualizaciones.
-var envOverrides = []string{"ADARVE_HOME", "ADARVE_RELEASES_URL", "ADARVE_REPO"}
+// configuración, sus datos o sus actualizaciones. Las de Bastion siguen
+// valiendo (ver config.Env).
+var envOverrides = []string{
+	"ADARVE_HOME", "ADARVE_RELEASES_URL", "ADARVE_REPO",
+	"BASTION_HOME", "BASTION_RELEASES_URL", "BASTION_REPO",
+}
 
 // dropUntrustedEnv descarta, con privilegios, las variables que redirigen
 // la configuración, las instantáneas o las actualizaciones, salvo con
@@ -265,13 +344,17 @@ func dropUntrustedEnv(cmd *cobra.Command) {
 	if gf.trustEnv || cmd.Name() == "deadman" || !probes.Privileged() {
 		return
 	}
+	dropEnv()
+}
+
+func dropEnv() {
 	for _, k := range envOverrides {
 		if v := os.Getenv(k); v != "" {
-			fmt.Fprintf(os.Stderr, "aviso: con privilegios se ignora %s=%s (usa --trust-env si es intencionado", k, v)
-			if k == "ADARVE_RELEASES_URL" || k == "ADARVE_REPO" {
-				fmt.Fprint(os.Stderr, ", o --releases-url / --repo en adarve update")
+			other := ""
+			if !strings.HasSuffix(k, "_HOME") {
+				other = ", o --releases-url / --repo en adarve update"
 			}
-			fmt.Fprintln(os.Stderr, ")")
+			sayErr("aviso: con privilegios se ignora %s=%s (usa --trust-env si es a propósito%s)\n", k, report.Clean(v), other)
 			_ = os.Unsetenv(k)
 		}
 	}

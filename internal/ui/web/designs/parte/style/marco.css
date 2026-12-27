@@ -1,0 +1,46 @@
+/* El índice, sobre la mesa; la pantalla, en una hoja blanca. */
+.app { display: grid; grid-template-columns: var(--lado) minmax(0, 1fr); min-height: 100vh; }
+.salto { position: absolute; left: 8px; top: -60px; z-index: 9; padding: 8px 14px; border: 0; border-radius: var(--radio); background: var(--accion); color: var(--en-accion); }
+.salto:focus { top: 8px; }
+
+.indice { position: sticky; top: 0; height: 100vh; padding: 28px 16px 20px; display: flex; flex-direction: column; overflow-y: auto; }
+.marca { display: flex; align-items: center; gap: 9px; padding: 0 8px; font: 600 19px/1 var(--serif); text-decoration: none; }
+.marca span { padding-top: 3px; }
+.version { position: absolute; top: 31px; right: 24px; font-size: 12px; color: var(--gris); }
+.almena { width: 22px; height: 22px; fill: currentColor; }
+.equipo { padding: 26px 8px 0; }
+.equipo-nombre { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+.equipo-sistema { color: var(--gris); font-size: 13px; }
+.equipo-sistema span { display: block; }
+.ronda { padding: 14px 8px 0; }
+.ronda .btn { width: 100%; }
+.ronda .nota { margin-top: 6px; }
+.btn.boton-menu { display: none; }
+.indice-cuerpo { display: flex; flex-direction: column; flex: 1; padding-top: 22px; }
+.indice nav li { display: grid; }
+.indice nav a { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 0 10px 0 8px; line-height: 34px; border-radius: var(--radio); text-decoration: none; color: var(--tinta-2); }
+.indice nav a:hover { color: var(--tinta); background: color-mix(in srgb, var(--realce) 60%, var(--mesa)); }
+.indice nav a[aria-current] { background: var(--papel); color: var(--tinta); font-weight: 600; }
+.cuenta { font: 500 15px/1 var(--serif); color: var(--tinta); }
+.indice-pie { margin-top: auto; padding: 24px 8px 0; display: grid; gap: 12px; }
+.indice-pie .btn { margin-left: -10px; justify-self: start; }
+.pie-hoja { display: none; }
+.solo-lectura { display: flex; gap: 8px; font-size: 13px; color: var(--tinta-2); }
+.solo-lectura .icono { margin-top: 2px; }
+
+.papel { position: relative; background: var(--papel); min-width: 0; }
+/* La línea del margen baja por toda la hoja. */
+.papel::before { content: ""; position: absolute; top: 0; bottom: 0; left: calc(24px + var(--margen) + var(--canal) / 2); width: 1px; background: var(--raya); }
+.vista { padding: 34px var(--borde-d) 34px 24px; }
+
+/* La hoja: el margen y, al lado, la lectura. */
+.hoja { position: relative; display: grid; grid-template-columns: var(--margen) minmax(0, 1fr); column-gap: var(--canal); align-content: start; }
+
+/* Avisos ------------------------------------------------------------------ */
+.avisos { position: relative; display: grid; }
+.avisos:empty { display: none; }
+.aviso { display: flex; align-items: center; gap: 12px; padding: 9px var(--borde-d) 9px 24px; background: var(--realce); font-size: 14px; }
+.aviso + .aviso { margin-top: 1px; }
+.aviso p { flex: 1; }
+.aviso-error { background: var(--accion); color: var(--en-accion); }
+.aviso-error .btn { border-color: currentColor; background: transparent; }

@@ -1,0 +1,67 @@
+{{define "ports"}}<table class="ports">
+      <thead><tr><th>Puerto</th><th>Quién llega</th><th>Programa</th><th>Servicio</th><th>Dirección</th></tr></thead>
+      <tbody>{{range .}}
+        <tr>
+          <td class="who">{{.Port.Port}}/{{.Proto}}</td>
+          <td><span class="reach" data-reach="{{.Reach}}">{{.ReachName}}</span>{{with .FirewallWhy}}<small>{{.}}</small>{{end}}</td>
+          <td>{{.Who}}{{with .Services}}<small>{{join . ", "}}</small>{{end}}{{if .Origin}}<small{{if .Suspect}} class="suspect"{{end}}>{{.Origin}}</small>{{end}}</td>
+          <td data-name="Servicio">{{.Known}}</td>
+          <td data-name="Dirección"><code>{{join .Addresses ", "}}</code></td>
+        </tr>{{end}}
+      </tbody>
+    </table>{{end}}
+{{template "head" .}}
+  <section class="verdict">
+    <h2 class="sr">Resultado</h2>
+    {{template "score" .}}
+    <div>
+      {{template "lead" .}}
+      {{with .Rep.Changes}}<p>{{template "delta" $.Delta}} que en el análisis del {{date .Since}}.</p>{{end}}
+    </div>
+  </section>
+
+  {{if .Changes}}<section>
+    <h2>Qué ha cambiado</h2>
+    <ul class="changes">{{range .Changes}}<li>{{if .Worse}}<b>Peor</b>{{else}}<b>Mejor</b>{{end}} {{.Text}}</li>{{end}}</ul>
+  </section>{{end}}
+
+  <section>
+    <h2>Riesgos</h2>
+    {{if .Rep.Findings}}<ul class="findings">{{range .Rep.Findings}}<li>
+      <span class="sev" data-sev="{{.Severity}}">{{sev .Severity}}</span>
+      <div>
+        <h3>{{.Title}} <span class="id">{{.Subject}}</span></h3>
+        <p>{{.Detail}}</p>
+        {{with .Fix}}<p><b>Qué hacer.</b> {{.}}</p>{{end}}
+        {{with fix .}}<pre><code>{{.}}</code></pre>{{end}}
+      </div></li>{{end}}</ul>
+    {{else}}<p>No se ha encontrado ningún riesgo expuesto a la red.</p>{{end}}
+  </section>
+
+  <section class="wide">
+    <h2>Puertos abiertos a la red</h2>
+    {{if .Ports}}{{template "ports" .Ports}}{{else}}<p>Ningún servicio escucha en la red.</p>{{end}}
+    {{if .Local}}<details class="more"><summary>{{len .Local}} más {{if eq (len .Local) 1}}escucha{{else}}escuchan{{end}} solo en este equipo</summary>{{template "ports" .Local}}</details>{{end}}
+  </section>
+
+  <section>
+    <h2>Recursos compartidos</h2>
+    {{if .Rep.Shares}}<table>
+      <thead><tr><th>Recurso</th><th>Carpeta</th><th>Quién entra</th></tr></thead>
+      <tbody>{{range .Rep.Shares}}<tr><td class="who">{{.Name}} <span class="id">{{.Kind}}</span></td><td data-name="Carpeta"><code>{{.Path}}</code></td><td>{{access .}}</td></tr>{{end}}</tbody>
+    </table>{{else}}<p>El equipo no comparte ninguna carpeta.</p>{{end}}
+  </section>
+
+  <section>
+    <h2>Administradores</h2>
+    {{if .Rep.Admins}}<table>
+      <thead><tr><th>Cuenta</th><th>Tipo</th><th>Origen</th></tr></thead>
+      <tbody>{{range .Rep.Admins}}<tr><td class="who">{{.Name}}</td><td data-name="Tipo">{{.Kind}}</td><td data-name="Origen">{{.Source}}</td></tr>{{end}}</tbody>
+    </table>{{else}}<p>No se pudieron leer.</p>{{end}}
+  </section>
+
+  <footer>
+    <p>La puntuación parte de 100 y cada riesgo resta por su gravedad: crítico 30, alto 15, medio 7 y bajo 3.</p>
+    <p>Generado por Adarve {{.Rep.Version}} el {{date .Rep.FinishedAt}}. El análisis solo lee: no ha cambiado nada en el equipo.</p>
+  </footer>
+{{template "foot" .}}

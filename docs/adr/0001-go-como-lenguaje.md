@@ -14,6 +14,6 @@ El agente debe ejecutarse en Windows 10/11, Windows Server 2016-2025 y varias di
 Go para el agente/CLI y para el servidor, sin CGO.
 
 ## Consecuencias
-- ✅ Un único binario de unos 4 MB por plataforma, sin dependencias.
+- ✅ Un único binario por plataforma, sin dependencias (hoy, unos 13 MB con las reglas y la consola dentro).
 - ✅ Modelos compartidos (`pkg/rule`, `adarve.report/v1`).
 - ⚠️ Algunas consultas de Windows se hacen mediante PowerShell (lista blanca) en lugar de WMI nativo; se migrarán a llamadas nativas cuando compense.

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Ruby570bocadito/adarve/rules/schema/rule.schema.json",
   "title": "Regla de Adarve",
-  "description": "Control de seguridad declarativo. Ver docs/04-motor-de-reglas.md. Para validación en el editor añade al inicio del YAML: # yaml-language-server: $schema=../schema/rule.schema.json",
+  "description": "Control de seguridad declarativo. Ver docs/reglas.md. Para validación en el editor añade al inicio del YAML: # yaml-language-server: $schema=../schema/rule.schema.json",
   "type": "object",
   "additionalProperties": false,
   "required": ["id", "title", "description", "category", "severity", "platforms", "profiles", "check", "remediation"],
@@ -19,7 +19,7 @@
     },
     "requires": {
       "description": "Etiquetas que el equipo debe tener TODAS; si falta alguna, la regla aparece como 'no aplica'.",
-      "type": "array", "items": { "enum": ["windows-joined", "sudo-classic", "sudo-rs"] }
+      "type": "array", "items": { "enum": ["windows-joined", "windows-build-17763", "windows-build-18362", "windows-build-22621", "windows-build-26100", "windows-credential-guard", "sudo-classic", "sudo-rs", "container"] }
     },
     "profiles": { "type": "array", "minItems": 1, "items": { "type": "string" } },
     "references": {
@@ -49,7 +49,7 @@
           "enum": ["remote-access"]
         },
         "actions": {
-          "description": "Cambios tipados que aplica 'adarve harden'. Los parámetros de cada tipo los valida 'adarve rules lint'. Ver docs/05-remediacion-segura.md.",
+          "description": "Cambios tipados que aplica 'adarve harden'. Los parámetros de cada tipo los valida 'adarve rules lint'. Ver docs/remediacion.md.",
           "type": "array",
           "items": { "$ref": "#/$defs/action" }
         }
@@ -58,13 +58,18 @@
     "impact": { "type": "string" }
   },
   "$defs": {
+    "when": {
+      "description": "Etiquetas (las de platforms y requires) que el equipo debe cumplir TODAS; un ! delante niega la etiqueta. Si no se cumplen, la comprobación se salta y la acción no se aplica.",
+      "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^!?[a-z0-9-]+$" }
+    },
     "action": {
       "type": "object",
       "required": ["type"],
       "properties": {
         "type": {
           "enum": ["registry.set", "secpol.set", "auditpol.set", "service.config", "defender.asr", "defender.pref", "firewall.remote_address", "sysctl.set", "sshd.set", "kmod.block", "systemd.disable", "file.mode", "file.kv_set", "sudoers.defaults"]
-        }
+        },
+        "when": { "$ref": "#/$defs/when" }
       }
     },
     "check": {
@@ -78,8 +83,9 @@
         "all": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/check" } },
         "any": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/check" } },
         "label": { "type": "string" },
+        "when": { "$ref": "#/$defs/when" },
         "probe": {
-          "enum": ["file_content", "file_regex", "file_kv", "sysctl", "file", "sshd", "kmod", "systemd", "mount", "package", "registry", "secpol", "auditpol", "service", "ps"]
+          "enum": ["file_content", "file_regex", "file_kv", "sysctl", "file", "sshd", "kmod", "systemd", "mount", "package", "sudoers", "accounts", "apt_config", "firewall", "registry", "secpol", "auditpol", "service", "ps"]
         },
         "field": { "type": "string" },
         "op": {

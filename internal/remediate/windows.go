@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -37,12 +39,23 @@ func run(ctx context.Context, exe string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, args...)
+	probes.Isolate(cmd)
 	cmd.Env = probes.PSEnviron() // ver PSEnviron: también para powershell.exe
-	out, err := cmd.CombinedOutput()
+	b, err := cmd.CombinedOutput()
+	out := consoleText(b)
 	if err != nil {
-		return string(out), fmt.Errorf("%s: %v: %s", filepath.Base(exe), err, strings.TrimSpace(string(out)))
+		return out, fmt.Errorf("%s: %v: %s", filepath.Base(exe), err, strings.TrimSpace(out))
 	}
-	return string(out), nil
+	return out, nil
+}
+
+// consoleText es la salida de un programa como texto: secedit, auditpol y
+// PowerShell dan sus errores en la página de códigos de la consola.
+func consoleText(b []byte) string {
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	return probes.DecodeConsole(b)
 }
 
 // ---- registry.set ------------------------------------------------------------
@@ -110,6 +123,10 @@ func (registrySet) Capture(_ context.Context, p probes.Params) (State, error) {
 	for _, sub := range targets {
 		entry := map[string]any{"sub": sub, "exists": false}
 		k, err := registry.OpenKey(registry.LOCAL_MACHINE, sub, registry.QUERY_VALUE|registry.WOW64_64KEY)
+		if err != nil && !errors.Is(err, registry.ErrNotExist) {
+			// Si se diera por inexistente, el rollback borraría el valor.
+			return nil, fmt.Errorf(`HKLM\%s: %w`, sub, err)
+		}
 		if err == nil {
 			_, typ, err := k.GetValue(name, nil)
 			if err == nil {
@@ -394,6 +411,11 @@ func num(v any) float64 {
 		return x
 	case int:
 		return float64(x)
+	case bool:
+		if x {
+			return 1
+		}
+		return 0
 	}
 	f, _ := strconv.ParseFloat(fmt.Sprint(v), 64)
 	return f
@@ -405,13 +427,29 @@ func setStart(name string, start uint32, delayed bool) error {
 		return err
 	}
 	defer done()
-	cfg, err := s.Config()
-	if err != nil {
+	return changeStart(s, start, delayed)
+}
+
+// Las pruebas las sustituyen: cambiar un servicio de verdad pide privilegios.
+var changeConfig, changeConfig2 = windows.ChangeServiceConfig, windows.ChangeServiceConfig2
+
+// changeStart cambia solo el tipo de arranque. UpdateConfig reescribe el
+// servicio entero con lo que devuelve Config, donde la ruta ya viene expandida
+// (sin %SystemRoot%) y los textos traducidos, y ningún rollback lo repone.
+func changeStart(s *mgr.Service, start uint32, delayed bool) error {
+	const same = windows.SERVICE_NO_CHANGE
+	if err := changeConfig(s.Handle, same, start, same, nil, nil, nil, nil, nil, nil, nil); err != nil || start != mgr.StartAutomatic {
 		return err
 	}
-	cfg.StartType = start
-	cfg.DelayedAutoStart = delayed && start == mgr.StartAutomatic
-	return s.UpdateConfig(cfg)
+	cfg, err := s.Config()
+	if err != nil || cfg.DelayedAutoStart == delayed {
+		return err
+	}
+	var info windows.SERVICE_DELAYED_AUTO_START_INFO
+	if delayed {
+		info.IsDelayedAutoStartUp = 1
+	}
+	return changeConfig2(s.Handle, windows.SERVICE_CONFIG_DELAYED_AUTO_START_INFO, (*byte)(unsafe.Pointer(&info)))
 }
 
 func (serviceConfig) Apply(_ context.Context, p probes.Params) error {
@@ -528,8 +566,7 @@ func (defenderASR) Capture(ctx context.Context, p probes.Params) (State, error) 
 }
 
 func (defenderASR) Describe(p probes.Params, before State) string {
-	names := map[int]string{0: "desactivada", 1: "bloquear", 2: "auditar", 6: "avisar"}
-	return fmt.Sprintf("regla ASR %s: %s → %s", asrGUID(p), names[int(num(before["mode"]))], names[ASRModes[p.String("mode")]])
+	return fmt.Sprintf("regla ASR %s: %s → %s", asrGUID(p), asrModeNames[int(num(before["mode"]))], asrModeNames[ASRModes[p.String("mode")]])
 }
 
 func (defenderASR) Apply(ctx context.Context, p probes.Params) error {
