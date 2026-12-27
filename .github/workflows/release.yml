@@ -61,6 +61,9 @@ jobs:
           args: release --clean ${{ env.NOTES }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Si dos etiquetas apuntan al mismo commit (vX.Y.Z-rc.N y vX.Y.Z),
+          # GoReleaser elegiría la candidata.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
       - name: Comprobar la firma publicada
         run: openssl dgst -sha256 -verify "$RUNNER_TEMP/signing.pub" -signature dist/checksums.txt.sig dist/checksums.txt
       - name: Borrar la clave de firma
