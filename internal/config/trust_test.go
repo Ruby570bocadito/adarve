@@ -77,7 +77,8 @@ func TestCheckRuleDir(t *testing.T) {
 	if err := CheckRuleDir(mine); err == nil {
 		t.Error("una carpeta temporal la puede cambiar cualquier usuario")
 	}
-	sys := "/etc/skel"
+	// No /etc/skel: en las máquinas de GitHub enlaza a carpetas con permiso para todos.
+	sys := "/etc/pam.d"
 	if runtime.GOOS == "windows" {
 		sys = filepath.Join(os.Getenv("SystemRoot"), "System32", "drivers", "etc")
 	}

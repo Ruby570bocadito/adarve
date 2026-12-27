@@ -64,3 +64,12 @@ func TestFileRegexKeepsAllMatches(t *testing.T) {
 		}
 	}
 }
+
+// rollback lee los parámetros de un JSON, donde todo número es un float64.
+func TestParamsStringNumber(t *testing.T) {
+	for want, v := range map[string]any{"201326592": 201326592.0, "0": 0.0, "0.5": 0.5, "14": 14} {
+		if got := (Params{"value": v}).String("value"); got != want {
+			t.Errorf("%v: %q, quiero %q", v, got, want)
+		}
+	}
+}

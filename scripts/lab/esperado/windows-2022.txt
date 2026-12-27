@@ -1,6 +1,6 @@
 # Laboratorio de Adarve · windows-2022
-# Imagen: win22 20261026.347.1
-# Sistema: Windows Server 2022 Datacenter · 20348.5761
+# Imagen: win22 20261213.394.1
+# Sistema: Windows Server 2022 Datacenter · 20348.6019
 # Perfiles: win-server-l2
 #
 # Estado esperado de cada control en la imagen del runner de GitHub, sin
@@ -85,5 +85,5 @@ WIN-SYS-008   fail    actual «no configurado» · esperado «entre 1 y 900» ·
 WIN-SYS-009   pass
 WIN-SYS-010   fail    actual «0 (por defecto)» · esperado «1» · HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\DisableWebPnPDownload
 WIN-UPD-001   pass
-WIN-UPD-002   pass
-WIN-WRM-001   pass
+WIN-UPD-002   fail    actual «disabled» · esperado «≠ disabled» · servicio wuauserv
+WIN-WRM-001   fail    actual «1» · esperado «0» · local · HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Service\auth_basic

@@ -1,6 +1,6 @@
 # Laboratorio de Adarve · windows-2025
-# Imagen: win25-vs2026 20261021.278.1
-# Sistema: Windows Server 2025 Datacenter · 26100.33650
+# Imagen: win25-vs2026 20261213.340.1
+# Sistema: Windows Server 2025 Datacenter · 26100.34034
 # Perfiles: win-server-l2
 #
 # Estado esperado de cada control en la imagen del runner de GitHub, sin
@@ -86,4 +86,4 @@ WIN-SYS-009   pass
 WIN-SYS-010   fail    actual «0 (por defecto)» · esperado «1» · HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Printers\DisableWebPnPDownload
 WIN-UPD-001   pass
 WIN-UPD-002   pass
-WIN-WRM-001   pass
+WIN-WRM-001   fail    actual «1» · esperado «0» · local · HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Service\auth_basic

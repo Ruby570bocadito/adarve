@@ -183,6 +183,8 @@ func (p Params) String(key string) string {
 		return v
 	case nil:
 		return ""
+	case float64: // un número leído de JSON: 201326592, no 2.01326592e+08
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	default:
 		return fmt.Sprint(v)
 	}
