@@ -183,7 +183,9 @@ jobs:
           # la dirección, y la página no pone cookies.
           read -r id key < <(curl -sf -H "X-Adarve-Token: $tok" $base/api/reports | jq -r '.[-1] | "\(.id) \(.key)"')
           test "$(curl -s -o /dev/null -w '%{http_code}' "$base/r/$id.html?t=$tok")" = 401
-          curl -sf "$base/r/$id.html?k=$key" | grep -q 'data-theme-toggle'
+          # A un fichero: «grep -q» cierra la tubería al encontrarlo y curl fallaría.
+          curl -sf "$base/r/$id.html?k=$key" -o ronda.html
+          grep -q 'data-theme-toggle' ronda.html
           test "$(curl -s -D - -o /dev/null "$base/?t=$tok" | grep -ci '^set-cookie')" = 0
           sudo kill "$pid" || true
       # Ciclo completo de hardening en la máquina desechable del runner:
