@@ -1,6 +1,6 @@
 # adarve.notify/v1 · notify.Event · json
 # aviso por webhook en formato JSON (adarve schedule)
-# Generado por internal/compat (go test ./internal/compat -update). Ver docs/16-formatos-y-compatibilidad.md.
+# Generado por internal/compat (go test ./internal/compat -update). Ver docs/formatos.md.
 errors: lista (opcional)
 errors[]: texto
 host: texto
@@ -12,8 +12,10 @@ new_exposure[]: texto
 regressions: lista (opcional)
 regressions[]: texto
 scan_score: número
+scan_unscored: booleano (opcional)
 schema: texto
 surface_score: número
+surface_unscored: booleano (opcional)
 test: booleano (opcional)
 time: fecha RFC 3339
 title: texto

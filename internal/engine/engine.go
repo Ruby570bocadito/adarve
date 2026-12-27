@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -67,8 +68,12 @@ type ExceptionRef struct {
 // Engine evalúa reglas en paralelo.
 type Engine struct {
 	Concurrency int
-	// HostTags son las etiquetas del equipo; se usan para el campo requires.
+	// HostTags son las etiquetas del equipo; se usan para requires y when.
 	HostTags []string
+	// OnResult (opcional) recibe cada resultado en cuanto se conoce, para
+	// quien sigue la evaluación en directo. Se llama desde varias goroutines
+	// a la vez y antes de aplicar las excepciones.
+	OnResult func(Result)
 }
 
 // New crea un motor con la concurrencia por defecto.
@@ -98,15 +103,14 @@ func (e *Engine) Run(ctx context.Context, rules []*rule.Rule, progress func(done
 				start := time.Now()
 				var ev Eval
 				if req := rules[i].MissingRequirement(e.HostTags); req != "" {
-					msg := rule.RequirementMessages[req]
-					if msg == "" {
-						msg = "requiere la plataforma " + req
-					}
-					ev = Eval{Status: NA, Message: msg}
+					ev = Eval{Status: NA, Message: rule.UnmetReason(req)}
 				} else {
 					ev = e.evalCheck(ctx, rules[i].Check)
 				}
 				results[i] = Result{Rule: rules[i], Eval: ev, DurationMs: time.Since(start).Milliseconds()}
+				if e.OnResult != nil {
+					e.OnResult(results[i])
+				}
 				n := atomic.AddInt64(&done, 1)
 				if progress != nil {
 					progress(int(n), len(rules))
@@ -191,6 +195,9 @@ func (e *Engine) evalCheck(ctx context.Context, c rule.Check) (ev Eval) {
 			ev = Eval{Status: Error, Message: fmt.Sprintf("error interno: %v", r)}
 		}
 	}()
+	if tag := rule.Unmet(c.When, e.HostTags); tag != "" {
+		return Eval{Status: NA, Label: c.Label, Message: rule.UnmetReason(tag)}
+	}
 	switch {
 	case len(c.All) > 0:
 		return e.evalComposite(ctx, c, c.All, true)
@@ -201,9 +208,17 @@ func (e *Engine) evalCheck(ctx context.Context, c rule.Check) (ev Eval) {
 }
 
 func (e *Engine) evalComposite(ctx context.Context, c rule.Check, children []rule.Check, all bool) Eval {
+	manual := 0 // hijos que tiene que juzgar una persona (ver judgeVariants)
 	ev := Eval{Label: c.Label}
 	var pass, fail, errs, skipped, na int
+	var unmet []string // por qué se saltan los hijos que no son para este equipo
 	for _, ch := range children {
+		if tag := rule.Unmet(ch.When, e.HostTags); tag != "" {
+			if why := rule.UnmetReason(tag); !slices.Contains(unmet, why) {
+				unmet = append(unmet, why)
+			}
+			continue
+		}
 		r := e.evalCheck(ctx, ch)
 		ev.Children = append(ev.Children, r)
 		switch r.Status {
@@ -215,6 +230,8 @@ func (e *Engine) evalComposite(ctx context.Context, c rule.Check, children []rul
 			errs++
 		case Skipped:
 			skipped++
+		case Manual:
+			manual++
 		default:
 			na++
 		}
@@ -226,6 +243,8 @@ func (e *Engine) evalComposite(ctx context.Context, c rule.Check, children []rul
 		ev.Status = Error
 	case all && skipped > 0:
 		ev.Status = Skipped
+	case all && manual > 0:
+		ev.Status = Manual
 	case all && pass > 0:
 		ev.Status = Pass
 	case !all && pass > 0:
@@ -236,36 +255,56 @@ func (e *Engine) evalComposite(ctx context.Context, c rule.Check, children []rul
 		ev.Status = Error
 	case !all && skipped > 0:
 		ev.Status = Skipped
+	case !all && manual > 0:
+		ev.Status = Manual
 	case !all && fail > 0:
 		ev.Status = Fail
 	default:
 		ev.Status = NA
 	}
-	// Resumen legible para la fila principal del informe.
-	for _, ch := range ev.Children {
-		if ch.Status == ev.Status || (ev.Status == NA && ch.Message != "") {
-			if ev.Message == "" {
-				ev.Message = ch.Message
-			}
-			if ev.Actual == "" && ch.Status != Pass {
-				ev.Actual, ev.Expected, ev.Source = ch.Actual, ch.Expected, ch.Source
-			}
+	if len(ev.Children) == 0 {
+		ev.Message = strings.Join(unmet, "; ")
+		return ev
+	}
+	// Explica el resultado la primera hija con su estado, pero si solo dice
+	// que algo está o falta va antes la que enseña el valor que cuenta: en
+	// «directiva o ajuste local» sin directiva, el ajuste. En un all que falla
+	// no se busca más: lo que falta ya es la causa.
+	lead := -1
+	for i, ch := range ev.Children {
+		if ch.Status != ev.Status {
+			continue
+		}
+		if lead < 0 {
+			lead = i
+		}
+		if hasValue(ch) {
+			lead = i
+			break
+		}
+		if all && ev.Status == Fail {
+			break
 		}
 	}
-	if ev.Status == Pass {
-		ev.Actual, ev.Expected = "", ""
-		if len(ev.Children) > 0 {
-			first := ev.Children[0]
-			for _, ch := range ev.Children {
-				if ch.Status == Pass {
-					first = ch
-					break
-				}
-			}
-			ev.Actual, ev.Expected, ev.Source = first.Actual, first.Expected, first.Source
-		}
+	if lead < 0 {
+		return ev
 	}
+	// Va la primera: los informes enseñan la primera hija con el estado del
+	// grupo.
+	ch := ev.Children[lead]
+	ev.Children = slices.Insert(slices.Delete(ev.Children, lead, lead+1), 0, ch)
+	ev.Actual, ev.Expected, ev.Source, ev.Message = ch.Actual, ch.Expected, ch.Source, ch.Message
 	return ev
+}
+
+// hasValue indica si la evidencia es un valor (leído o por defecto) y no solo
+// si algo está o falta.
+func hasValue(ev Eval) bool {
+	switch ev.Actual {
+	case "", "presente", "ausente", "no configurado", "no presente":
+		return false
+	}
+	return true
 }
 
 func (e *Engine) evalLeaf(ctx context.Context, c rule.Check) Eval {
@@ -357,6 +396,7 @@ func (e *Engine) evalLeaf(ctx context.Context, c rule.Check) Eval {
 	}
 	if ok {
 		ev.Status = Pass
+		judgeVariants(&ev, c, obs.Variants)
 	} else {
 		ev.Status = Fail
 	}

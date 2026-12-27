@@ -19,7 +19,7 @@ check:
 remediation:
   summary: Fijar kernel.randomize_va_space = 2 de forma persistente.
   commands: |
-    echo 'kernel.randomize_va_space = 2' > /etc/sysctl.d/60-adarve-aslr.conf
+    echo 'kernel.randomize_va_space = 2' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl -w kernel.randomize_va_space=2
   breaking_risk: none
   actions:
@@ -47,7 +47,7 @@ check:
 remediation:
   summary: Fijar kernel.kptr_restrict = 2 (o 1).
   commands: |
-    echo 'kernel.kptr_restrict = 2' > /etc/sysctl.d/60-adarve-kptr.conf
+    echo 'kernel.kptr_restrict = 2' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl -w kernel.kptr_restrict=2
   breaking_risk: none
   actions:
@@ -74,7 +74,7 @@ check:
 remediation:
   summary: Fijar kernel.dmesg_restrict = 1.
   commands: |
-    echo 'kernel.dmesg_restrict = 1' > /etc/sysctl.d/60-adarve-dmesg.conf
+    echo 'kernel.dmesg_restrict = 1' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl -w kernel.dmesg_restrict=1
   breaking_risk: none
   actions:
@@ -103,7 +103,7 @@ check:
 remediation:
   summary: Fijar kernel.yama.ptrace_scope = 1.
   commands: |
-    echo 'kernel.yama.ptrace_scope = 1' > /etc/sysctl.d/60-adarve-ptrace.conf
+    echo 'kernel.yama.ptrace_scope = 1' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl -w kernel.yama.ptrace_scope=1
   breaking_risk: low
   actions:
@@ -129,15 +129,19 @@ check:
   op: eq
   expected: 0
 remediation:
-  summary: Fijar fs.suid_dumpable = 0 y limitar los core dumps.
+  summary: Fijar fs.suid_dumpable = 0 y desactivar apport (Ubuntu), que lo vuelve a poner a 2 en cada arranque.
   commands: |
-    echo 'fs.suid_dumpable = 0' > /etc/sysctl.d/60-adarve-coredump.conf
+    echo 'fs.suid_dumpable = 0' >> /etc/sysctl.d/99-zz-adarve.conf
+    systemctl disable --now apport.service   # solo en Ubuntu
     sysctl -w fs.suid_dumpable=0
-  breaking_risk: none
+  breaking_risk: low
   actions:
+    - type: systemd.disable
+      unit: apport.service
     - type: sysctl.set
       key: fs.suid_dumpable
       value: 0
+impact: En Ubuntu dejan de recogerse los informes de fallos de los programas (apport).
 ---
 id: LNX-KRN-006
 title: Protección de enlaces simbólicos y duros
@@ -165,7 +169,7 @@ check:
 remediation:
   summary: Activar ambos parámetros.
   commands: |
-    printf 'fs.protected_symlinks = 1\nfs.protected_hardlinks = 1\n' > /etc/sysctl.d/60-adarve-links.conf
+    printf 'fs.protected_symlinks = 1\nfs.protected_hardlinks = 1\n' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl --system
   breaking_risk: none
   actions:
@@ -195,10 +199,10 @@ check:
   expected: 1
   on_missing: na
 remediation:
-  summary: Fijar kernel.unprivileged_bpf_disabled = 1.
+  summary: Fijar kernel.unprivileged_bpf_disabled = 2 (con 1 no se podría volver atrás hasta reiniciar).
   commands: |
-    echo 'kernel.unprivileged_bpf_disabled = 1' > /etc/sysctl.d/60-adarve-bpf.conf
-    sysctl -w kernel.unprivileged_bpf_disabled=1
+    echo 'kernel.unprivileged_bpf_disabled = 2' >> /etc/sysctl.d/99-zz-adarve.conf
+    sysctl -w kernel.unprivileged_bpf_disabled=2
   breaking_risk: low
   actions:
     - type: sysctl.set
@@ -225,7 +229,7 @@ check:
 remediation:
   summary: Fijar ambos parámetros en 2 (también en directorios con escritura de grupo).
   commands: |
-    printf 'fs.protected_fifos = 2\nfs.protected_regular = 2\n' > /etc/sysctl.d/60-adarve-fifos.conf
+    printf 'fs.protected_fifos = 2\nfs.protected_regular = 2\n' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl --system
   breaking_risk: none
   actions:
@@ -256,7 +260,7 @@ check:
 remediation:
   summary: Fijar kernel.perf_event_paranoid = 2 (o más, si la distribución lo admite).
   commands: |
-    echo 'kernel.perf_event_paranoid = 2' > /etc/sysctl.d/60-adarve-perf.conf
+    echo 'kernel.perf_event_paranoid = 2' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl --system
   breaking_risk: low
   actions:
@@ -286,7 +290,7 @@ check:
 remediation:
   summary: Activar kernel.kexec_load_disabled (no se puede volver a desactivar hasta reiniciar).
   commands: |
-    echo 'kernel.kexec_load_disabled = 1' > /etc/sysctl.d/60-adarve-kexec.conf
+    echo 'kernel.kexec_load_disabled = 1' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl --system
   breaking_risk: medium
   actions:
@@ -316,7 +320,7 @@ check:
 remediation:
   summary: Fijar dev.tty.ldisc_autoload = 0.
   commands: |
-    echo 'dev.tty.ldisc_autoload = 0' > /etc/sysctl.d/60-adarve-tty.conf
+    echo 'dev.tty.ldisc_autoload = 0' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl --system
   breaking_risk: low
   actions:
@@ -345,7 +349,7 @@ check:
 remediation:
   summary: Fijar net.core.bpf_jit_harden = 2.
   commands: |
-    echo 'net.core.bpf_jit_harden = 2' > /etc/sysctl.d/60-adarve-bpf.conf
+    echo 'net.core.bpf_jit_harden = 2' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl --system
   breaking_risk: none
   actions:
@@ -374,7 +378,7 @@ check:
 remediation:
   summary: Fijar kernel.sysrq = 0.
   commands: |
-    echo 'kernel.sysrq = 0' > /etc/sysctl.d/60-adarve-sysrq.conf
+    echo 'kernel.sysrq = 0' >> /etc/sysctl.d/99-zz-adarve.conf
     sysctl --system
   breaking_risk: low
   actions:

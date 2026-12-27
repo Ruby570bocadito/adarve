@@ -51,6 +51,30 @@ function Adarve([string[]]$Arguments) {
 function Version { if (Test-Path $Exe) { (& $Exe version --short | Select-Object -First 1).Trim() } else { 'ninguna' } }
 function ExpectVersion([string]$v) { $got = Version; Check ($got -eq $v) "versión $v (instalada: $got)" }
 function Task([string]$path) { Get-ScheduledTask -TaskPath $path -TaskName 'Escaneo diario' -ErrorAction SilentlyContinue }
+# El PATH del sistema tal como está en el registro: tipo y texto sin expandir.
+$EnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+function RawPath {
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($EnvKey)
+    try { return "$($k.GetValueKind('Path')) $($k.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))" } finally { $k.Close() }
+}
+# Una instalación de Bastion con la ronda diaria a las 07:45.
+function FakeBastion {
+    New-Item -ItemType Directory -Force -Path $OldDir, (Join-Path $OldData 'reports') | Out-Null
+    Copy-Item (Join-Path $env:SystemRoot 'System32\where.exe') (Join-Path $OldDir 'bastion.exe')
+    '{"schema":"bastion.report/v1"}' | Set-Content -Encoding utf8 (Join-Path $OldData 'reports\antiguo.json')
+    # El config.yaml que escribía "bastion init" y reglas propias.
+    $repo = Split-Path (Split-Path $PSScriptRoot)
+    Copy-Item (Join-Path $repo 'internal\config\testdata\bastion-windows.yaml') (Join-Path $OldData 'config.yaml')
+    Copy-Item -Recurse (Join-Path $repo 'rules\testdata\v1\rules.d') $OldData
+    # Como la dejaba Bastion: solo Administradores y SYSTEM (sin herencia).
+    & icacls.exe $OldData /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /T /Q | Out-Null
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($EnvKey, $true)
+    $k.SetValue('Path', ($k.GetValue('Path', '', 'DoNotExpandEnvironmentNames') + ";$OldDir"), $k.GetValueKind('Path'))
+    $k.Close()
+    $action = New-ScheduledTaskAction -Execute (Join-Path $OldDir 'bastion.exe') -Argument 'schedule run'
+    $trigger = New-ScheduledTaskTrigger -Daily -At '07:45'
+    Register-ScheduledTask -TaskPath '\Bastion\' -TaskName 'Escaneo diario' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+}
 
 $server = Start-Process -FilePath python -ArgumentList @('-m', 'http.server', $Port, '--bind', '127.0.0.1', '--directory', (Join-Path $Dir 'mirror')) -PassThru -WindowStyle Hidden
 try {
@@ -59,17 +83,8 @@ try {
     }
 
     Step 'Una instalación antigua de Bastion'
-    New-Item -ItemType Directory -Force -Path $OldDir, (Join-Path $OldData 'reports') | Out-Null
-    Copy-Item (Join-Path $env:SystemRoot 'System32\where.exe') (Join-Path $OldDir 'bastion.exe')
-    '{"schema":"bastion.report/v1"}' | Set-Content -Encoding utf8 (Join-Path $OldData 'reports\antiguo.json')
-    'profile: auto' | Set-Content -Encoding utf8 (Join-Path $OldData 'config.yaml')
-    # Como la dejaba Bastion: solo Administradores y SYSTEM (sin herencia).
-    & icacls.exe $OldData /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /T /Q | Out-Null
-    $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    [Environment]::SetEnvironmentVariable('Path', "$path;$OldDir", 'Machine')
-    $action = New-ScheduledTaskAction -Execute (Join-Path $OldDir 'bastion.exe') -Argument 'schedule run'
-    $trigger = New-ScheduledTaskTrigger -Daily -At '07:45'
-    Register-ScheduledTask -TaskPath '\Bastion\' -TaskName 'Escaneo diario' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    $pathBefore = RawPath
+    FakeBastion
     Pass 'Bastion con datos, configuración, PATH y ronda diaria a las 07:45'
 
     Step '1. Instalar v9.9.8 y migrar desde Bastion'
@@ -78,6 +93,8 @@ try {
     ExpectVersion '9.9.8'
     Check (Test-Path (Join-Path $Data 'reports\antiguo.json')) 'informes trasladados a ProgramData\Adarve'
     Check (Test-Path (Join-Path $Data 'config.yaml')) 'configuración trasladada'
+    Check (-not (Select-String -Path (Join-Path $Data 'config.yaml') -Pattern '^[^#]*ProgramData\\+Bastion' -Quiet)) 'config.yaml no apunta a la carpeta de Bastion'
+    Check ((Adarve @('rules', 'show', 'EMP-WIN-001', '--no-color')) -eq 0) 'reglas propias de Bastion cargadas'
     Check (-not (Test-Path $OldData)) 'ProgramData\Bastion retirado'
     Check (-not (Test-Path $OldDir)) 'Program Files\Bastion retirado'
     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';'
@@ -90,9 +107,7 @@ try {
 
     Step '2. Volver a ejecutar el instalador (ya está al día con esa versión)'
     $r = Install @('-Version', 'v9.9.8')
-    # install.ps1 no lleva BOM: ejecutado como fichero, Windows PowerShell 5.1
-    # lo lee como ANSI y la «á» sale como dos caracteres.
-    Check ($r.Code -eq 0 -and $r.Out -match 'ya est.{1,2} instalado') 'no reinstala'
+    Check ($r.Code -eq 0 -and $r.Out -match 'ya está instalado') 'no reinstala, y las tildes se leen bien'
 
     Step '3. adarve update a la última versión firmada'
     Check ((Adarve @('update', '--releases-url', $Url, '--no-color')) -eq 0) 'update termina bien'
@@ -104,6 +119,8 @@ try {
     Check ((Install @('-Version', 'v9.9.6', '-Force')).Code -ne 0) 'rechaza una release sin firma'
     Check ((Adarve @('update', '--releases-url', $Url, '--version', 'v9.9.7', '--force', '--no-color')) -ne 0) 'update rechaza una firma inválida'
     Check ((Adarve @('update', '--releases-url', $Url, '--version', 'v9.9.6', '--force', '--no-color')) -ne 0) 'update rechaza una release sin firma'
+    Check ((Install @('-Version', 'v9.9.5', '-Force')).Code -ne 0) 'rechaza una versión firmada con la etiqueta de otra'
+    Check ((Adarve @('update', '--releases-url', $Url, '--version', 'v9.9.5', '--force', '--no-color')) -ne 0) 'update rechaza una versión firmada con la etiqueta de otra'
     ExpectVersion '9.9.9'
 
     Step '5. Release sin firma con -Insecure (versiones anteriores a la firma)'
@@ -118,14 +135,32 @@ try {
     Move-Item $sig "$sig.bak"
     Check ((Install @('-Local', $zip, '-Force')).Code -ne 0) '-Local sin checksums.txt.sig rechazado'
     Move-Item "$sig.bak" $sig
+    Set-Content -LiteralPath $Exe 'corrupto'
+    Check ((Install @('-Local', $zip)).Code -eq 0) 'sustituye un adarve.exe corrupto'
+    ExpectVersion '9.9.8'
 
     Step '7. Desinstalar'
+    # Un cambio del acceso remoto sin confirmar: su dead-man switch sigue armado.
+    $noop = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\where.exe')
+    Register-ScheduledTask -TaskPath '\Adarve\' -TaskName 'Dead-man chg-20000101-000000' -Action $noop -User 'SYSTEM' | Out-Null
+    $r = Install @('-Uninstall')
+    Check ($r.Code -ne 0 -and (Test-Path $Exe)) 'no desinstala con un cambio del acceso remoto sin confirmar'
+    Unregister-ScheduledTask -TaskPath '\Adarve\' -TaskName 'Dead-man chg-20000101-000000' -Confirm:$false
     Check ((Install @('-Uninstall')).Code -eq 0) 'desinstala'
     Check (-not (Test-Path $Exe)) 'adarve.exe eliminado'
     Check ($null -eq (Task '\Adarve\')) 'ronda diaria retirada'
     Check (Test-Path $Data) 'datos conservados sin -Purge'
     Check ((Install @('-Uninstall', '-Purge')).Code -eq 0) 'desinstala con -Purge'
     Check (-not (Test-Path $Data)) '-Purge borra los datos'
+    Check ((RawPath) -eq $pathBefore) 'el PATH del sistema queda como estaba, con sus variables sin expandir'
+
+    Step '8. Migrar desde un Bastion con la ronda diaria desactivada'
+    FakeBastion
+    Disable-ScheduledTask -TaskPath '\Bastion\' -TaskName 'Escaneo diario' | Out-Null
+    Check ((Install @('-Version', 'v9.9.8')).Code -eq 0) 'el instalador termina bien'
+    Check ($null -eq (Task '\Bastion\')) 'tarea de Bastion retirada'
+    Check ($null -eq (Task '\Adarve\')) 'la de Adarve no se activa sola'
+    Check ((Install @('-Uninstall', '-Purge')).Code -eq 0) 'desinstala'
 
     Write-Host "`nInstalador de Windows: todo correcto" -ForegroundColor Green
 } finally {

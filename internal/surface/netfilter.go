@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,7 +33,15 @@ type nfBase struct {
 type nfChain struct {
 	name  string
 	rules []nfRule
+	count int // reglas del firewall: una con un vmap ocupa varias en rules
 }
+
+// Restricciones de una regla que también mira inputDefault.
+const (
+	unknownLimit    = "con condiciones que Adarve no evalúa"
+	ifaceLimit      = "en la interfaz "
+	sourcePortLimit = "desde el puerto de origen "
+)
 
 type portRange struct{ lo, hi int }
 
@@ -47,11 +56,11 @@ type nfRule struct {
 	dst      string   // direcciones de destino (como en Windows, las locales)
 	skip     bool     // no se aplica a una conexión nueva a un puerto local
 	unknown  bool     // tiene condiciones que no se evalúan
-	// flags indica que la regla mira los flags TCP (--syn, --tcp-flags,
-	// "tcp flags & …"): solo afecta a ciertos paquetes. Un bloqueo con esa
-	// condición (anti escaneo) no impide una conexión normal; un permiso
+	// some indica que la regla solo afecta a ciertos paquetes: mira los flags
+	// TCP (--syn, --tcp-flags, "tcp flags & …") o tiene un límite de velocidad.
+	// Un bloqueo así (anti escaneo) no impide una conexión normal; un permiso
 	// sí la deja pasar (el SYN que la abre).
-	flags   bool
+	some    bool
 	verdict string // accept, drop, jump, goto, return o "" (sigue)
 	target  string // clave de la cadena de jump/goto
 }
@@ -64,18 +73,18 @@ type nfResult struct {
 	rule       string // la regla que aceptó o bloqueó
 }
 
-// policy resume la acción por defecto de la entrada: drop si alguna cadena
-// base descarta lo que no permite una regla.
-func (nf *netfilter) policy() string {
-	if len(nf.bases) == 0 {
-		return ""
+// setPolicy resume en InputPolicy qué pasa con lo que ninguna regla menciona.
+// La política de las cadenas no basta: la de firewalld es aceptar, y es su
+// última regla la que rechaza el resto. v6 y wan son los de inputDefault.
+func (fw *Firewall) setPolicy(v6 bool, wan []string) {
+	if len(fw.nf.bases) == 0 {
+		return
 	}
-	for _, b := range nf.bases {
-		if b.policy == "drop" {
-			return "drop"
-		}
+	policy, _, err := fw.inputDefault(v6, wan)
+	if err != nil {
+		policy = PolicyUnknown
 	}
-	return "accept"
+	fw.InputPolicy = policy
 }
 
 // ruleCount cuenta las reglas alcanzables desde las cadenas de entrada.
@@ -87,7 +96,7 @@ func (nf *netfilter) ruleCount() int {
 			return 0
 		}
 		seen[c] = true
-		n := len(c.rules)
+		n := c.count
 		for _, r := range c.rules {
 			if r.target != "" {
 				n += walk(nf.chains[r.target])
@@ -165,6 +174,70 @@ func (res nfResult) access(b nfBase) Access {
 	return Access{State: FirewallFiltered, Why: fmt.Sprintf("ninguna regla lo permite (la cadena %s descarta por defecto)", b.chain.name)}
 }
 
+// inputDefault dice qué hace el firewall con una conexión que ninguna regla
+// menciona (drop o accept) y por qué. v6 indica si el equipo tiene IPv6 y wan
+// son las interfaces por las que sale a la red. Da error si depende de
+// condiciones que no se evalúan.
+func (fw *Firewall) inputDefault(v6 bool, wan []string) (policy, why string, err error) {
+	p := Port{Port: fw.nf.unusedPort(), Addresses: []string{"0.0.0.0"}}
+	if v6 {
+		p.Addresses = []string{"::"} // también IPv4: decide la familia que más deja pasar
+	}
+	for _, p.Proto = range []string{"udp", "tcp"} {
+		a := fw.nf.evaluate(p)
+		if a.State == FirewallOpen || anyoneFrom(a.Limits, wan) {
+			return PolicyAccept, a.Why, nil
+		}
+		if containsFold(a.Limits, unknownLimit) {
+			err = fmt.Errorf("el firewall deja pasar tráfico con condiciones que Adarve no evalúa (regla %s): revísalas a mano", strings.Join(a.Rules, ", "))
+		}
+		why = a.Why
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return PolicyDrop, why, nil
+}
+
+// anyoneFrom indica si alguna restricción deja pasar a cualquiera: la interfaz
+// que da a la red, o un puerto de origen, que elige quien se conecta.
+func anyoneFrom(limits, wan []string) bool {
+	for _, l := range limits {
+		if strings.HasPrefix(l, sourcePortLimit) {
+			return true
+		}
+		names, ok := strings.CutPrefix(l, ifaceLimit)
+		for _, n := range strings.Split(names, ", ") {
+			for _, w := range wan {
+				if match, _ := path.Match(n, w); ok && match {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// unusedPort es el primer puerto que no menciona ninguna regla.
+func (nf *netfilter) unusedPort() int {
+	used := map[int]bool{}
+	for _, c := range nf.chains {
+		for _, r := range c.rules {
+			for _, pr := range r.ports {
+				for i := max(pr.lo, 0); i <= min(pr.hi, 65535); i++ {
+					used[i] = true
+				}
+			}
+		}
+	}
+	for i := 1; i <= 65535; i++ {
+		if !used[i] {
+			return i
+		}
+	}
+	return 1
+}
+
 func famName(f string) string {
 	if f == "ip6" {
 		return "IPv6"
@@ -229,58 +302,43 @@ func (nf *netfilter) run(c *nfChain, p Port, fam string, depth int) nfResult {
 			}
 			res.addLimits(labels, r.ref)
 		case "drop":
-			if restricted || partial || r.flags {
+			if restricted || partial || r.some {
 				continue
 			}
 			res.verdict, res.rule = "drop", r.ref
 			return res
 		case "jump", "goto":
 			sub := nf.run(nf.chains[r.target], p, fam, depth+1)
-			if r.flags && sub.verdict == "drop" {
-				// Solo ciertos paquetes (anti escaneo) van a parar a un bloqueo.
-				continue
-			}
-			if restricted {
-				// Solo para parte del tráfico (una interfaz, unos orígenes). Si
-				// la subcadena a su vez solo acepta desde ciertos orígenes, esos
-				// son los que cuentan: son más concretos.
-				switch {
-				case sub.verdict == "accept":
-					res.addLimits(labels, sub.rule)
-				case len(sub.limits) > 0:
-					for _, x := range sub.limits {
-						res.limits = appendOnce(res.limits, x)
-					}
-					for _, x := range sub.limitRules {
-						res.limitRules = appendOnce(res.limitRules, x)
-					}
-				}
-				// Con goto, ese tráfico ya no vuelve a esta cadena.
-				partial = partial || r.verdict == "goto"
-				continue
-			}
 			if sub.verdict == "accept" {
-				return sub
+				if !restricted {
+					return sub
+				}
+				res.addLimits(labels, sub.rule)
+			} else {
+				// Lo que la subcadena solo acepta desde ciertos orígenes cuenta
+				// siempre, y es más concreto que las condiciones del salto.
+				for _, x := range sub.limits {
+					res.limits = appendOnce(res.limits, x)
+				}
+				for _, x := range sub.limitRules {
+					res.limitRules = appendOnce(res.limitRules, x)
+				}
 			}
-			if sub.verdict == "drop" && partial {
-				continue
-			}
-			for _, x := range sub.limits {
-				res.limits = appendOnce(res.limits, x)
-			}
-			for _, x := range sub.limitRules {
-				res.limitRules = appendOnce(res.limitRules, x)
-			}
-			if sub.verdict == "drop" {
+			switch {
+			case restricted || r.some:
+				// Solo va parte del tráfico (una interfaz, ciertos paquetes): lo
+				// que la subcadena bloquee no es todo. Con goto, esa parte ya no
+				// vuelve a esta cadena.
+				partial = partial || r.verdict == "goto"
+			case sub.verdict == "drop" && !partial:
 				res.verdict, res.rule = "drop", sub.rule
 				return res
-			}
-			if r.verdict == "goto" {
+			case r.verdict == "goto":
 				res.verdict = "return"
 				return res
 			}
 		case "return":
-			if restricted || r.flags {
+			if restricted || r.some {
 				partial = true
 				continue
 			}
@@ -335,6 +393,25 @@ func (r *nfRule) applies(p Port, fam string) bool {
 	return true
 }
 
+// from limita la regla a esos orígenes (0.0.0.0/0 y ::/0 son cualquiera).
+func (r *nfRule) from(addrs []string) {
+	if !containsFold(addrs, "0.0.0.0/0") && !containsFold(addrs, "::/0") {
+		r.limits = append(r.limits, parseAddrs(strings.Join(addrs, ",")).describe(false)...)
+	}
+}
+
+// ctState aplica una condición sobre el estado de la conexión. La que llega a
+// un puerto es nueva, así que las demás reglas no van con ella.
+func (r *nfRule) ctState(states []string, pos bool) {
+	switch isNew := containsFold(states, "new"); {
+	case isNew == pos:
+	case pos && containsFold(states, "untracked"):
+		r.unknown = true // solo si una regla notrack la deja sin seguimiento
+	default:
+		r.skip = true
+	}
+}
+
 // labels devuelve las restricciones de la regla (vacío si no tiene).
 func (r *nfRule) labels() []string {
 	out := append([]string(nil), r.limits...)
@@ -342,7 +419,7 @@ func (r *nfRule) labels() []string {
 		out = append(out, parseAddrs(r.dst).describe(true)...)
 	}
 	if r.unknown {
-		out = append(out, "con condiciones que Adarve no evalúa")
+		out = append(out, unknownLimit)
 	}
 	return out
 }
@@ -356,7 +433,7 @@ func ifaceLabel(names []string) string {
 		}
 		out = append(out, n)
 	}
-	return "en la interfaz " + strings.Join(out, ", ")
+	return ifaceLimit + strings.Join(out, ", ")
 }
 
 // ---- nftables (nft -j list ruleset) -----------------------------------------
@@ -384,6 +461,7 @@ func parseNftJSON(data []byte, skipTables map[string]bool) (*netfilter, error) {
 	}
 	nf := &netfilter{chains: map[string]*nfChain{}}
 	sets := map[string][]string{}
+	maps := map[string][]json.RawMessage{}
 	var chains []chainObj
 	var rules []ruleObj
 	for _, item := range doc.Nftables {
@@ -399,14 +477,16 @@ func parseNftJSON(data []byte, skipTables map[string]bool) (*netfilter, error) {
 				if json.Unmarshal(raw, &r) == nil {
 					rules = append(rules, r)
 				}
-			case "set":
+			case "set", "map":
 				var s setObj
-				if json.Unmarshal(raw, &s) == nil {
-					var vals []string
-					for _, e := range s.Elem {
-						vals = append(vals, nftValues(e)...)
-					}
-					sets[s.Family+"/"+s.Table+"/"+s.Name] = vals
+				if json.Unmarshal(raw, &s) != nil {
+					continue
+				}
+				k := s.Family + "/" + s.Table + "/" + s.Name
+				if kind == "map" {
+					maps[k] = s.Elem
+				} else if all, err := json.Marshal(s.Elem); err == nil {
+					sets[k] = nftValues(all)
 				}
 			}
 		}
@@ -430,37 +510,43 @@ func parseNftJSON(data []byte, skipTables map[string]bool) (*netfilter, error) {
 			pre[key(c.Family, c.Table, c.Name)] = c.Policy == "drop"
 		}
 	}
-	count := map[string]int{}
 	for _, r := range rules {
 		ch := nf.chains[key(r.Family, r.Table, r.Chain)]
 		if ch == nil {
 			continue
 		}
-		ck := key(r.Family, r.Table, r.Chain)
-		count[ck]++
-		rule := nfRule{ref: fmt.Sprintf("«%s #%d»", r.Chain, count[ck])}
+		ch.count++
+		rule := nfRule{ref: fmt.Sprintf("«%s #%d»", r.Chain, ch.count)}
 		if r.Comment != "" {
 			rule.ref = "«" + r.Comment + "»"
 		}
+		set := func(name string) []string { return sets[key(r.Family, r.Table, name)] }
+		var split []nfRule
 		for _, e := range r.Expr {
-			nftExpr(&rule, e, func(name string) ([]string, bool) {
-				v, ok := sets[key(r.Family, r.Table, name)]
-				return v, ok
-			})
-			if rule.target != "" && !strings.Contains(rule.target, "/") {
-				rule.target = key(r.Family, r.Table, rule.target)
+			if raw, ok := e["vmap"]; ok {
+				split = nftVmap(rule, raw, set, func(name string) []json.RawMessage { return maps[key(r.Family, r.Table, name)] })
+			} else {
+				nftExpr(&rule, e, set)
 			}
 		}
-		if r.Family == "ip" || r.Family == "ip6" {
-			rule.family = firstNonEmpty(rule.family, r.Family)
+		if split == nil {
+			split = []nfRule{rule}
 		}
-		ch.rules = append(ch.rules, rule)
+		for _, one := range split {
+			if one.target != "" {
+				one.target = key(r.Family, r.Table, one.target)
+			}
+			if r.Family == "ip" || r.Family == "ip6" {
+				one.family = firstNonEmpty(one.family, r.Family)
+			}
+			ch.rules = append(ch.rules, one)
+		}
 	}
 	// Cadenas anteriores a la entrada que descartan tráfico: no se evalúan
-	// (salvo las antisuplantación con fib, que son condiciones desconocidas).
+	// (las antisuplantación no cuentan: no afectan a una conexión normal).
 	for k, drop := range pre {
 		for _, r := range nf.chains[k].rules {
-			drop = drop || (r.verdict == "drop" && !r.skip && !r.unknown)
+			drop = drop || (r.verdict == "drop" && !r.skip)
 		}
 		if drop {
 			nf.uncovered = appendOnce(nf.uncovered, "nft "+k)
@@ -470,8 +556,10 @@ func parseNftJSON(data []byte, skipTables map[string]bool) (*netfilter, error) {
 	return nf, nil
 }
 
-// nftExpr incorpora a la regla una expresión de nft.
-func nftExpr(r *nfRule, e map[string]json.RawMessage, set func(string) ([]string, bool)) {
+// nftExpr incorpora a la regla una expresión de nft. Lo que no se reconoce no
+// se ignora: deja la regla con condiciones sin evaluar, y así ni un bloqueo
+// cierra el puerto ni un permiso se pierde.
+func nftExpr(r *nfRule, e map[string]json.RawMessage, set func(string) []string) {
 	for kind, raw := range e {
 		switch kind {
 		case "accept", "drop", "return":
@@ -483,176 +571,244 @@ func nftExpr(r *nfRule, e map[string]json.RawMessage, set func(string) ([]string
 			if json.Unmarshal(raw, &t) == nil {
 				r.verdict, r.target = kind, t.Target
 			}
-		case "counter", "log", "notrack", "meta", "mangle", "quota", "ct":
-			// Sentencias sin efecto en la decisión (meta/ct como asignación).
-		case "limit":
-			var l struct{ Inv bool }
-			if json.Unmarshal(raw, &l) == nil && l.Inv {
-				r.unknown = true // "limit rate over": solo parte del tráfico
-			}
-		case "xt":
-			var x struct{ Name string }
-			_ = json.Unmarshal(raw, &x)
-			switch x.Name {
-			case "comment", "tcp", "udp", "limit":
-			case "conntrack", "state":
-				// iptables-nft no traduce el estado: casi siempre es
-				// ESTABLISHED,RELATED o INVALID.
-				r.skip = true
-			case "icmp", "icmp6":
-				r.proto = "other"
-			default:
-				r.unknown = true
-			}
+		case "continue", "counter", "log", "notrack", "mangle", "last", "flow", "secmark", "dup",
+			"ct helper", "ct timeout", "ct expectation":
+			// Sin efecto en la decisión.
+		case "limit", "quota", "ct count", "set", "map", "meter":
+			r.some = true // con un límite, solo llega al veredicto parte del tráfico
 		case "match":
 			var m struct {
 				Op    string
 				Left  map[string]json.RawMessage
 				Right json.RawMessage
 			}
-			if json.Unmarshal(raw, &m) != nil {
+			if json.Unmarshal(raw, &m) != nil || !nftMatch(r, m.Op, m.Left, m.Right, set) {
 				r.unknown = true
-				continue
 			}
-			nftMatch(r, m.Op, m.Left, m.Right, set)
+		case "xt":
+			// Extensión de iptables: nft da su nombre, pero no los argumentos.
+			var x struct{ Type, Name string }
+			_ = json.Unmarshal(raw, &x)
+			switch {
+			case x.Name == "comment" || iptNoEffect[x.Name]:
+			case x.Name == "REJECT":
+				r.verdict = "drop"
+			case x.Name == "icmp" || x.Name == "icmp6":
+				r.proto = "other"
+			case x.Name == "limit":
+				r.some = true
+			case x.Type == "match":
+				r.unknown = true
+			default:
+				r.decidesAlone()
+			}
 		default:
-			r.unknown = true // queue, socket, tproxy…
+			r.decidesAlone()
 		}
 	}
 }
 
-func nftMatch(r *nfRule, op string, left map[string]json.RawMessage, right json.RawMessage, set func(string) ([]string, bool)) {
+// decidesAlone marca una regla que pasa la conexión a quien decide fuera del
+// firewall (queue, synproxy…) o que no se conoce: no se puede dar por cerrada.
+func (r *nfRule) decidesAlone() {
+	r.unknown = true
+	if r.verdict == "" {
+		r.verdict = "accept"
+	}
+}
+
+// nftVmap reparte una regla con un mapa de veredictos ("tcp dport vmap { 22 :
+// accept, 25 : drop }") en una por elemento.
+func nftVmap(r nfRule, raw json.RawMessage, set func(string) []string, elems func(string) []json.RawMessage) []nfRule {
+	var m struct {
+		Key  map[string]json.RawMessage
+		Data json.RawMessage
+	}
+	_ = json.Unmarshal(raw, &m)
+	var inline struct{ Set []json.RawMessage }
+	var name string
+	if json.Unmarshal(m.Data, &name) == nil {
+		inline.Set = elems(strings.TrimPrefix(name, "@"))
+	} else {
+		_ = json.Unmarshal(m.Data, &inline)
+	}
+	var out, rest []nfRule
+	for _, el := range inline.Set {
+		var pair [2]json.RawMessage
+		var verdict map[string]json.RawMessage
+		one := r
+		one.limits = append([]string(nil), r.limits...)
+		if json.Unmarshal(el, &pair) != nil || json.Unmarshal(pair[1], &verdict) != nil {
+			one.decidesAlone()
+			out = append(out, one)
+			continue
+		}
+		var wrapped struct{ Elem struct{ Val json.RawMessage } } // con caducidad o contador
+		if json.Unmarshal(pair[0], &wrapped) == nil && wrapped.Elem.Val != nil {
+			pair[0] = wrapped.Elem.Val
+		}
+		nftExpr(&one, verdict, set)
+		if string(pair[0]) == `"*"` { // lo que no está en el mapa
+			rest = append(rest, one)
+			continue
+		}
+		one.unknown = !nftMatch(&one, "==", m.Key, pair[0], set) || one.unknown
+		out = append(out, one)
+	}
+	if len(inline.Set) == 0 { // vacío (se llena en marcha) o ilegible
+		r.decidesAlone()
+		return []nfRule{r}
+	}
+	return append(out, rest...)
+}
+
+// nftMatch aplica a la regla una condición de nft. Devuelve false si no la
+// entiende del todo: solo vale lo que se reconoce aquí.
+func nftMatch(r *nfRule, op string, left map[string]json.RawMessage, right json.RawMessage, set func(string) []string) bool {
 	pos := op == "==" || op == "in" || op == ""
 	vals := nftValues(right)
-	if len(vals) == 1 && strings.HasPrefix(vals[0], "@") {
-		if v, ok := set(vals[0][1:]); ok && len(v) > 0 {
-			vals = v
+	named := len(vals) == 1 && strings.HasPrefix(vals[0], "@")
+	if named {
+		if v := set(vals[0][1:]); len(v) > 0 {
+			vals, named = v, false
 		}
 	}
 	for kind, raw := range left {
+		var k struct {
+			Protocol, Field string   // payload
+			Key             string   // meta, ct
+			Result          string   // fib
+			Flags           []string // fib
+		}
+		_ = json.Unmarshal(raw, &k)
 		switch kind {
 		case "payload":
-			var pl struct{ Protocol, Field string }
-			if json.Unmarshal(raw, &pl) != nil || pl.Protocol == "" {
-				r.unknown = true
-				return
+			return nftPayload(r, k.Protocol, k.Field, op, pos, vals, named)
+		case "concat":
+			// "ip saddr . tcp dport": cada parte del valor, con la suya.
+			var keys []map[string]json.RawMessage
+			var val struct{ Concat []json.RawMessage }
+			if !pos || json.Unmarshal(raw, &keys) != nil || json.Unmarshal(right, &val) != nil || len(keys) != len(val.Concat) {
+				return false
 			}
-			nftPayload(r, pl.Protocol, pl.Field, op, pos, vals)
+			ok := true
+			for i := range keys {
+				ok = nftMatch(r, op, keys[i], val.Concat[i], set) && ok
+			}
+			return ok
+		case "&":
+			// "tcp flags & (fin | syn) == syn": solo ciertos paquetes (ver some).
+			var args []json.RawMessage
+			var first struct {
+				Payload struct{ Protocol, Field string }
+			}
+			if json.Unmarshal(raw, &args) != nil || len(args) == 0 || json.Unmarshal(args[0], &first) != nil ||
+				first.Payload.Protocol != "tcp" || first.Payload.Field != "flags" {
+				return false
+			}
+			return nftPayload(r, "tcp", "flags", op, pos, vals, named)
 		case "meta":
-			var mk struct{ Key string }
-			_ = json.Unmarshal(raw, &mk)
-			switch mk.Key {
-			case "l4proto":
-				if pos {
-					setProto(r, vals)
-				} else {
-					r.unknown = true
-				}
+			switch k.Key {
 			case "iifname", "iif":
-				switch {
-				case pos && len(vals) == 1 && vals[0] == "lo":
-					r.skip = true // solo el propio equipo
-				case pos:
-					r.limits = append(r.limits, ifaceLabel(vals))
-				case containsFold(vals, "lo"):
-					// "!= lo": todo lo que llega de la red
-				default:
-					r.unknown = true
+				if len(vals) == 1 && vals[0] == "lo" {
+					r.skip = r.skip || pos // "!= lo" es todo lo que llega de la red
+					return true
 				}
-			case "nfproto":
-				if pos && len(vals) == 1 {
-					r.family = map[string]string{"ipv4": "ip", "ipv6": "ip6"}[vals[0]]
+				if pos && len(vals) > 0 {
+					r.limits = append(r.limits, ifaceLabel(vals))
+					return true
+				}
+			case "l4proto":
+				if pos && !named && len(vals) > 0 {
+					setProto(r, vals)
+					return true
+				}
+			case "nfproto", "protocol":
+				v4, v6 := only(vals, "ipv4", "ip"), only(vals, "ipv6", "ip6")
+				switch {
+				case v4 && pos, v6 && !pos:
+					r.family = "ip"
+					return true
+				case v6 && pos, v4 && !pos:
+					r.family = "ip6"
+					return true
 				}
 			case "pkttype":
-				if !(pos && len(vals) == 1 && vals[0] == "host") {
-					r.skip = true // difusión o multidifusión, no una conexión
+				if only(vals, "host", "broadcast", "multicast", "other") {
+					r.skip = r.skip || containsFold(vals, "host") != pos // difusión: no es una conexión
+					return true
 				}
-			case "oif", "oifname", "skuid", "skgid", "cpu", "length", "protocol":
-			default:
-				r.unknown = true // mark, priority…
 			}
 		case "ct":
-			var ck struct{ Key string }
-			_ = json.Unmarshal(raw, &ck)
-			switch ck.Key {
-			case "state":
-				isNew := containsFold(vals, "new") || containsFold(vals, "untracked")
-				if pos != isNew {
-					r.skip = true // solo conexiones ya establecidas o inválidas
-				}
-			case "status":
-				if pos && containsFold(vals, "dnat") {
-					r.skip = true // solo tráfico redirigido (DNAT)
-				} else {
-					r.unknown = true
-				}
-			default:
-				r.unknown = true
+			switch {
+			case k.Key == "state" && only(vals, "new", "established", "related", "invalid", "untracked"):
+				r.ctState(vals, pos)
+				return true
+			case k.Key == "status" && pos && containsFold(vals, "dnat"):
+				r.skip = true // solo tráfico redirigido (DNAT)
+				return true
 			}
 		case "fib":
 			switch {
-			case containsFold(vals, "local") && pos:
-			case pos && (containsFold(vals, "multicast") || containsFold(vals, "broadcast")):
-				r.skip = true
-			default:
-				r.unknown = true // fib saddr . iif oif missing (antisuplantación)
+			case k.Result == "type" && containsFold(k.Flags, "daddr") && !named && len(vals) > 0:
+				r.skip = r.skip || containsFold(vals, "local") != pos // difusión o multidifusión
+				return true
+			case k.Result != "type" && op == "==" && (string(right) == "false" || string(right) == "0"):
+				r.skip = true // antisuplantación: solo lo que llega por una interfaz que no le toca
+				return true
 			}
-		case "&", "|", "^":
-			// tcp flags & (…) == syn: solo ciertos paquetes (ver flags).
-			r.flags = true
-		default:
-			r.unknown = true
 		}
 	}
+	return false
 }
 
-func nftPayload(r *nfRule, proto, field, op string, pos bool, vals []string) {
-	switch {
-	case field == "dport" && (proto == "tcp" || proto == "udp" || proto == "th"):
+// only indica si hay valores y todos son de los conocidos.
+func only(vals []string, known ...string) bool {
+	for _, v := range vals {
+		if !containsFold(known, v) {
+			return false
+		}
+	}
+	return len(vals) > 0
+}
+
+func nftPayload(r *nfRule, proto, field, op string, pos bool, vals []string, named bool) bool {
+	transport := proto == "tcp" || proto == "udp" || proto == "th"
+	ip := proto == "ip" || proto == "ip6"
+	if transport {
 		mergeProto(r, proto)
+	}
+	if ip {
+		r.family = proto
+	}
+	switch {
+	case transport && field == "dport":
 		ports, ok := parsePorts(vals, op)
-		if !ok {
-			r.unknown = true
-			return
+		if !ok || r.ports != nil { // con dos condiciones sobre el puerto, solo se mira la primera
+			return false
 		}
 		r.ports, r.portsNeg = ports, op == "!="
-	case field == "sport" && (proto == "tcp" || proto == "udp" || proto == "th"):
-		mergeProto(r, proto)
-		if pos {
-			r.limits = append(r.limits, "desde el puerto de origen "+strings.Join(vals, ", "))
-		} else {
-			r.unknown = true
-		}
-	case (proto == "ip" || proto == "ip6") && field == "saddr":
-		r.family = proto
-		if pos {
-			r.limits = append(r.limits, parseAddrs(strings.Join(vals, ",")).describe(false)...)
-		} else {
-			r.unknown = true
-		}
-	case (proto == "ip" || proto == "ip6") && field == "daddr":
-		r.family = proto
-		if pos {
-			r.dst = strings.Join(vals, ",")
-		} else {
-			r.unknown = true
-		}
-	case proto == "ip" && field == "protocol", proto == "ip6" && field == "nexthdr":
-		r.family = proto
-		if pos {
-			setProto(r, vals)
-		} else {
-			r.unknown = true
-		}
-	case proto == "tcp" || proto == "udp":
-		mergeProto(r, proto) // tcp flags…
+		return true
+	case transport && field == "sport" && pos && len(vals) > 0:
+		r.limits = append(r.limits, sourcePortLimit+strings.Join(vals, ", "))
+		return true
+	case proto == "tcp" && field == "flags":
+		r.some = true
+		return true
+	case ip && field == "saddr" && pos && len(vals) > 0:
+		r.from(vals)
+		return true
+	case ip && field == "daddr" && pos && len(vals) > 0:
+		r.dst = strings.Join(vals, ",")
+		return true
+	case ip && (field == "protocol" || field == "nexthdr") && pos && !named && len(vals) > 0:
+		setProto(r, vals)
+		return true
 	case proto == "icmp" || proto == "icmpv6" || proto == "sctp" || proto == "esp" || proto == "ah":
 		r.proto = "other"
-	case proto == "ip" || proto == "ip6" || proto == "ether" || proto == "vlan":
-		// Otros campos de la cabecera (ttl, dscp…)
-	default:
-		r.unknown = true
+		return true
 	}
+	return false
 }
 
 // setProto aplica "meta l4proto" o "ip protocol" con uno o varios valores.
@@ -714,7 +870,8 @@ func parsePorts(vals []string, op string) ([]portRange, bool) {
 }
 
 // nftValues convierte un valor de nft JSON en texto: números, cadenas,
-// conjuntos, rangos y prefijos.
+// conjuntos, rangos y prefijos. Vacío si alguna parte no se entiende: con el
+// resto se daría por cerrado lo que falta.
 func nftValues(raw json.RawMessage) []string {
 	var v any
 	if json.Unmarshal(raw, &v) != nil {
@@ -732,7 +889,11 @@ func flatten(v any) []string {
 	case []any:
 		var out []string
 		for _, e := range x {
-			out = append(out, flatten(e)...)
+			v := flatten(e)
+			if len(v) == 0 {
+				return nil
+			}
+			out = append(out, v...)
 		}
 		return out
 	case map[string]any:
@@ -767,7 +928,6 @@ func (nf *netfilter) parseIptablesSave(text, family string) {
 	inFilter := false
 	table := ""
 	policies := map[string]string{}
-	count := map[string]int{}
 	key := func(name string) string { return family + "/iptables/" + name }
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
@@ -797,13 +957,17 @@ func (nf *netfilter) parseIptablesSave(text, family string) {
 			if ch == nil {
 				continue
 			}
-			count[args[0]]++
+			ch.count++
 			r := iptRule(args[1:], family)
 			if r.ref == "" {
-				r.ref = fmt.Sprintf("«%s #%d»", args[0], count[args[0]])
+				r.ref = fmt.Sprintf("«%s #%d»", args[0], ch.count)
 			}
 			if r.target != "" {
 				r.target = key(r.target)
+				if nf.chains[r.target] == nil { // una extensión (NFQUEUE, SYNPROXY…), no una cadena
+					r.verdict, r.target = "", ""
+					r.decidesAlone()
+				}
 			}
 			ch.rules = append(ch.rules, r)
 		}
@@ -817,7 +981,16 @@ func (nf *netfilter) parseIptablesSave(text, family string) {
 	}
 }
 
-// iptRule interpreta las opciones de una regla de iptables.
+// iptNoEffect son las acciones de iptables que no deciden: la conexión sigue
+// con la regla siguiente.
+var iptNoEffect = map[string]bool{
+	"LOG": true, "NFLOG": true, "ULOG": true, "AUDIT": true, "TRACE": true, "TEE": true, "SET": true,
+	"MARK": true, "CONNMARK": true, "SECMARK": true, "CONNSECMARK": true, "CT": true, "NOTRACK": true,
+	"CLASSIFY": true, "DSCP": true, "TOS": true, "TCPMSS": true,
+}
+
+// iptRule interpreta las opciones de una regla de iptables. Las que no se
+// reconocen dejan la regla con condiciones sin evaluar.
 func iptRule(args []string, family string) nfRule {
 	r := nfRule{family: family}
 	neg := false
@@ -849,7 +1022,7 @@ func iptRule(args []string, family string) nfRule {
 			if neg {
 				r.unknown = true
 			} else {
-				r.limits = append(r.limits, parseAddrs(v).describe(false)...)
+				r.from([]string{v})
 			}
 		case "-d", "--destination", "--dst-range":
 			v := next(&i)
@@ -859,7 +1032,7 @@ func iptRule(args []string, family string) nfRule {
 				r.dst = v
 			}
 		case "-i", "--in-interface":
-			v := strings.TrimSuffix(next(&i), "+")
+			v := strings.Replace(next(&i), "+", "*", 1) // eth+ son todas las que empiezan así
 			switch {
 			case neg && v == "lo":
 			case neg:
@@ -869,13 +1042,16 @@ func iptRule(args []string, family string) nfRule {
 			default:
 				r.limits = append(r.limits, ifaceLabel([]string{v}))
 			}
-		case "-o", "--out-interface", "--log-prefix", "--log-level", "--reject-with", "--limit", "--limit-burst",
-			"--icmp-type", "--icmpv6-type", "--mask", "--name", "--seconds", "--hitcount", "--tcp-flags":
+		case "--log-prefix", "--log-level", "--reject-with", "--limit-burst",
+			"--icmp-type", "--icmpv6-type", "--mask", "--name", "--seconds", "--hitcount":
 			next(&i)
-			if a == "--tcp-flags" {
-				next(&i)
-				r.flags = true
-			}
+		case "--limit":
+			next(&i)
+			r.some = true
+		case "--tcp-flags":
+			next(&i)
+			next(&i)
+			r.some = true
 		case "-m", "--match":
 			switch m := next(&i); m {
 			case "tcp", "udp", "comment", "limit", "multiport", "conntrack", "state", "addrtype", "iprange", "icmp", "icmp6":
@@ -887,7 +1063,7 @@ func iptRule(args []string, family string) nfRule {
 		case "--dport", "--destination-port", "--dports", "--destination-ports", "--ports":
 			v := strings.ReplaceAll(next(&i), ":", "-")
 			ports, ok := parsePorts(strings.Split(v, ","), "")
-			if !ok {
+			if !ok || r.ports != nil {
 				r.unknown = true
 			} else {
 				r.ports, r.portsNeg = ports, neg
@@ -897,14 +1073,10 @@ func iptRule(args []string, family string) nfRule {
 			if neg {
 				r.unknown = true
 			} else {
-				r.limits = append(r.limits, "desde el puerto de origen "+strings.ReplaceAll(v, ":", "-"))
+				r.limits = append(r.limits, sourcePortLimit+strings.ReplaceAll(v, ":", "-"))
 			}
 		case "--ctstate", "--state":
-			v := strings.ToUpper(next(&i))
-			isNew := strings.Contains(v, "NEW") || strings.Contains(v, "UNTRACKED")
-			if isNew == neg {
-				r.skip = true
-			}
+			r.ctState(strings.Split(next(&i), ","), !neg)
 		case "--dst-type":
 			v := strings.ToUpper(next(&i))
 			switch {
@@ -915,7 +1087,7 @@ func iptRule(args []string, family string) nfRule {
 				r.skip = true // difusión o multidifusión
 			}
 		case "--syn":
-			r.flags = true
+			r.some = true
 		case "--src-type", "--set", "--update", "--rcheck", "--remove", "--rsource", "--rdest", "--limit-iface-in":
 			if a == "--src-type" {
 				next(&i)
@@ -934,15 +1106,14 @@ func iptRule(args []string, family string) nfRule {
 				r.ref = "«" + c + "»"
 			}
 		case "-j", "--jump", "-g", "--goto":
-			t := next(&i)
-			switch t {
-			case "ACCEPT":
+			switch t := next(&i); {
+			case t == "ACCEPT":
 				r.verdict = "accept"
-			case "DROP", "REJECT":
+			case t == "DROP" || t == "REJECT":
 				r.verdict = "drop"
-			case "RETURN":
+			case t == "RETURN":
 				r.verdict = "return"
-			case "LOG", "NFLOG", "ULOG", "AUDIT", "MARK", "CONNMARK", "CT", "TRACE", "NFQUEUE":
+			case iptNoEffect[t]:
 			default:
 				r.verdict, r.target = "jump", t
 				if a == "-g" || a == "--goto" {
@@ -1051,5 +1222,7 @@ func newLinuxFirewall(nft []byte, save4, save6 string) (*Firewall, error) {
 	if src == "" {
 		src = "nftables"
 	}
-	return &Firewall{Profiles: []FirewallProfile{}, Source: src, InputPolicy: nf.policy(), InboundRules: nf.ruleCount(), nf: nf}, nil
+	fw := &Firewall{Profiles: []FirewallProfile{}, Source: src, InboundRules: nf.ruleCount(), nf: nf}
+	fw.setPolicy(false, nil)
+	return fw, nil
 }

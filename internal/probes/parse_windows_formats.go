@@ -66,6 +66,8 @@ func secpolValue(section, raw string) any {
 // GUID de subcategoría (en minúsculas, sin llaves) → nombre y valor numérico
 // (0 sin auditoría, 1 aciertos, 2 errores, 3 ambos). Se usa el valor numérico
 // porque los textos ("Success and Failure") dependen del idioma de Windows.
+// Las filas de la directiva por usuario (auditpol /set /user) no cuentan: solo
+// valen para esa cuenta y taparían la del sistema.
 func parseAuditpolBackup(text string) (map[string]AuditSetting, error) {
 	r := csv.NewReader(strings.NewReader(text))
 	r.FieldsPerRecord = -1
@@ -94,6 +96,10 @@ func parseAuditpolBackup(text string) (map[string]AuditSetting, error) {
 			continue
 		}
 		if len(row) <= valCol || len(row) <= guidCol {
+			continue
+		}
+		// La segunda columna (Policy Target) es «System», DOMINIO\cuenta o un SID.
+		if target := strings.TrimSpace(row[1]); strings.Contains(target, `\`) || strings.HasPrefix(target, "S-1-") {
 			continue
 		}
 		guid := normGUID(row[guidCol])

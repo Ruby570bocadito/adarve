@@ -1,0 +1,123 @@
+{{template "head" .}}
+  <section class="verdict">
+    <h2 class="sr">Resultado</h2>
+    {{template "score" .}}
+    <div>
+      {{template "lead" .}}
+      {{if .Compared}}<p>{{template "delta" .Delta}} que en la ronda del {{date .Rep.Changes.Since}}.</p>{{end}}
+      {{if .States}}<ul class="states">{{range .States}}<li data-state="{{.ID}}"><b>{{.N}}</b> {{.Label}}</li>{{end}}</ul>{{end}}
+    </div>
+  </section>
+
+  {{with .Rep.Changes}}{{if or .Regressions .Fixed}}<section>
+    <h2>Qué ha cambiado</h2>
+    <ul class="changes">
+      {{range .Regressions}}<li><b>Ha empeorado</b> <a href="#{{.ID}}">{{.Title}}</a> <span class="id">{{.ID}}</span></li>{{end}}
+      {{range .Fixed}}<li><b>Corregido</b> {{.Title}} <span class="id">{{.ID}}</span></li>{{end}}
+    </ul>
+  </section>{{end}}{{end}}
+
+  {{if .Fails}}<section>
+    <h2>Qué falla</h2>
+    <table class="fails">
+      <thead><tr><th>Gravedad</th><th>Control</th><th>Qué hay</th><th>Qué debería haber</th><th>Arreglo</th></tr></thead>
+      <tbody>{{range .Fails}}
+        <tr>
+          <td><span class="sev" data-sev="{{.Rule.Severity}}">{{sev .Rule.Severity}}</span></td>
+          <td class="who"><a href="#{{.Rule.ID}}">{{.Rule.Title}}</a> <span class="id">{{.Rule.ID}}</span></td>
+          <td data-name="Hay"><code>{{commas .Leaf.Actual}}</code></td>
+          <td data-name="Debería"><code>{{commas .Leaf.Expected}}</code></td>
+          <td class="how">{{if .Wave}}Automático<small>ola {{.Wave}}</small>{{else}}<u>A mano</u>{{end}}</td>
+        </tr>{{end}}
+      </tbody>
+    </table>
+  </section>{{end}}
+
+  {{if .Waves}}<section>
+    <h2>Qué se puede reparar</h2>
+    <table class="waves">
+      <thead><tr><th>Ola</th><th class="n">Reparaciones</th><th class="n">Puntuación</th><th class="n">Mejora</th><th>Riesgo</th></tr></thead>
+      <tbody>{{range .Waves}}
+        <tr><td class="who">Ola {{.Wave}}</td><td class="n" data-name="Reparaciones">{{.Fixes}}</td><td class="n" data-name="Puntuación"><b>{{.Score.Value}}</b> {{.Score.Grade}}</td><td class="n" data-name="Mejora">+{{.Gain}}</td><td>{{.Note}}</td></tr>{{end}}
+      </tbody>
+    </table>
+    <p class="note">Cada ola incluye las anteriores. Al aplicarlas, Adarve guarda antes el estado de cada valor, comprueba el resultado y deshace lo que no surta efecto.{{if .Remote}} {{if eq .Remote 1}}Una puede{{else}}{{.Remote}} pueden{{end}} cortar el acceso remoto: solo se {{if eq .Remote 1}}aplica{{else}}aplican{{end}} si se añade <code>--include-remote</code>.{{end}} Para verlas sin cambiar nada: <code>adarve harden --wave 1</code></p>
+  </section>{{end}}
+
+  {{if .Categories}}<section>
+    <h2>Por categoría</h2>
+    <table class="cats">
+      <thead><tr><th>Categoría</th><th class="n">Puntuación</th><th aria-hidden="true"></th><th class="n">Fallan</th><th class="n">Evaluados</th></tr></thead>
+      <tbody>{{range .Categories}}{{if .Scored}}
+        <tr><td class="who">{{.Name}}</td><td class="n" data-name="Puntuación">{{.Value}}</td><td class="gauge" aria-hidden="true"><svg viewBox="0 0 100 6" preserveAspectRatio="none"><rect class="track" width="100" height="6"/><rect class="fill" width="{{.Value}}" height="6"/></svg></td><td class="n" data-name="Fallan">{{.Failed}}</td><td class="n" data-name="Evaluados">{{evaluated .Counts}}</td></tr>{{end}}{{end}}
+      </tbody>
+    </table>
+  </section>{{end}}
+
+  {{if .Techniques}}<section>
+    <h2>Ataques que facilita</h2>
+    <div>
+      <p>Técnicas de MITRE ATT&amp;CK que los controles fallidos dejan sin freno.</p>
+      <ul class="techniques">{{range .Techniques}}<li><a href="{{mitre .ID}}" rel="noopener noreferrer">{{.ID}}</a> <span class="sev" data-sev="{{.Worst}}">{{.Controls}} {{if eq .Controls 1}}control{{else}}controles{{end}}</span></li>{{end}}</ul>
+    </div>
+  </section>{{end}}
+
+  <section class="wide">
+    <h2>Todos los controles</h2>
+    <div class="filters">
+      <fieldset class="states"><legend class="sr">Estado</legend>
+        <span><input type="radio" name="estado" id="e-todos"{{if not .Fails}} checked{{end}}><label for="e-todos">Todos <b>{{len .Controls}}</b></label></span>
+        {{range .States}}<span><input type="radio" name="estado" id="e-{{.ID}}"{{if eq (print .ID) "fail"}} checked{{end}}><label for="e-{{.ID}}" data-state="{{.ID}}">{{.Label}} <b>{{.N}}</b></label></span>{{end}}
+      </fieldset>
+      <input type="search" data-search hidden placeholder="Buscar por nombre, identificador o técnica" aria-label="Buscar un control">
+    </div>
+    {{range .Controls}}<details class="control" data-state="{{.Status}}" data-find="{{.Search}}">
+      <summary>
+        <span class="sev" data-sev="{{.Rule.Severity}}">{{sev .Rule.Severity}}</span>
+        <span class="title">{{.Rule.Title}} <span class="id">{{.Rule.ID}}</span></span>
+        <span class="state" data-state="{{.Status}}">{{state .Status}}</span>
+      </summary>
+      <div class="body" id="{{.Rule.ID}}">
+        <div>
+          <p>{{.Rule.Description}}</p>
+          {{with .Rule.Rationale}}<h3>Por qué importa</h3><p>{{.}}</p>{{end}}
+          <h3>Qué se ha leído</h3>
+          <ul class="evidence">{{range .Leaves}}<li>
+            <span class="state" data-state="{{.Status}}">{{state .Status}}</span>
+            <dl>
+              {{with .Label}}<dt>Dónde</dt><dd>{{.}}</dd>{{end}}
+              {{with .Actual}}<dt>Hay</dt><dd><code>{{commas .}}</code></dd>{{end}}
+              {{with .Expected}}<dt>Debería haber</dt><dd><code>{{commas .}}</code></dd>{{end}}
+              {{with .Source}}<dt>Leído en</dt><dd><code>{{.}}</code></dd>{{end}}
+              {{with .Message}}<dt>Nota</dt><dd>{{.}}</dd>{{end}}
+            </dl></li>{{end}}
+          </ul>
+        </div>
+        <div>
+          {{with .Exception}}<h3>{{if .Expired}}Excepción caducada{{else}}Excepción{{end}}</h3>
+          <p>{{.Reason}}</p>
+          <p class="note">{{with .Owner}}Responsable: {{.}}. {{end}}{{if .Expired}}Caducó{{else}}Vale hasta{{end}} el {{.Expires}}.{{with .Hosts}} Solo en {{join . ", "}}.{{end}}</p>{{end}}
+          <h3>Cómo se arregla</h3>
+          <p>{{.Rule.Remediation.Summary}}</p>
+          {{with .Command}}<pre><code>{{.}}</code></pre><p class="note">Sin <code>--apply</code> solo enseña lo que haría.</p>{{end}}
+          {{with .Rule.Remediation.GPO}}<h3>En una directiva de grupo</h3><p>{{.}}</p>{{end}}
+          {{with .Rule.Remediation.Commands}}<h3>A mano</h3><pre><code>{{.}}</code></pre>{{end}}
+          {{with .Rule.Impact}}<h3>Qué puede dejar de funcionar</h3><p>{{.}}</p>{{end}}
+          <p class="note">Riesgo {{risk .Rule.Remediation.BreakingRisk}}{{if .Rule.Remediation.RebootRequired}}. Hay que reiniciar{{end}}.</p>
+          {{with .Rule.References}}<ul class="refs">
+            {{range .MitreTechniques}}<li><a href="{{mitre .}}" rel="noopener noreferrer">{{.}}</a></li>{{end}}
+            {{range .MitreMitigations}}<li><a href="{{mitre .}}" rel="noopener noreferrer">{{.}}</a></li>{{end}}
+            {{range .NIST}}<li>NIST {{.}}</li>{{end}}{{range .CIS}}<li>CIS {{.}}</li>{{end}}{{range .STIG}}<li>STIG {{.}}</li>{{end}}{{range .ENS}}<li>ENS {{.}}</li>{{end}}
+          </ul>{{end}}
+        </div>
+      </div>
+    </details>
+    {{end}}
+    <p class="empty" data-empty hidden>Ningún control coincide con la búsqueda.</p>
+  </section>
+
+  <footer>
+    <p>La puntuación es el porcentaje superado de los controles evaluados, con cada uno contado por su gravedad: crítico 10, alto 5, medio 3 y bajo 1. No cuentan los que no aplican, las excepciones, los que revisa una persona ni los que no se pudieron leer.</p>
+    <p>Generado por Adarve {{.Rep.Tool.Version}} el {{date .Rep.FinishedAt}}. La ronda solo lee: no ha cambiado nada en el equipo.</p>
+  </footer>
+{{template "foot" .}}

@@ -43,7 +43,7 @@ func TestSchemaNames(t *testing.T) {
 		remediate.ManifestSchema: "adarve.change/v1",
 	} {
 		if got != want {
-			t.Errorf("esquema %q, se esperaba %q: un cambio de versión exige la política de docs/16-formatos-y-compatibilidad.md", got, want)
+			t.Errorf("esquema %q, se esperaba %q: un cambio de versión exige la política de docs/formatos.md", got, want)
 		}
 	}
 }
@@ -59,7 +59,7 @@ func TestFrozenFormats(t *testing.T) {
 		got := Shape(reflect.TypeOf(f.value), f.tag)
 		path := filepath.Join("testdata", f.file)
 		header := "# " + f.schema + " · " + reflect.TypeOf(f.value).String() + " · " + f.tag + "\n# " + f.what +
-			"\n# Generado por internal/compat (go test ./internal/compat -update). Ver docs/16-formatos-y-compatibilidad.md.\n"
+			"\n# Generado por internal/compat (go test ./internal/compat -update). Ver docs/formatos.md.\n"
 		if *update {
 			if err := os.WriteFile(path, []byte(header+strings.Join(got, "\n")+"\n"), 0o644); err != nil {
 				t.Fatal(err)

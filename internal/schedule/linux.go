@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Ruby570bocadito/adarve/internal/probes"
 )
 
 // Unix (Linux): temporizador de systemd si el sistema arranca con systemd;
@@ -56,7 +58,9 @@ func newUnix() *unixScheduler {
 	return &unixScheduler{run: func(ctx context.Context, name string, args ...string) (string, error) {
 		ctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+		cmd := exec.CommandContext(ctx, name, args...)
+		probes.Isolate(cmd)
+		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return string(out), fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}
@@ -75,6 +79,9 @@ func serviceUnit(exe string) string {
 	return fmt.Sprintf(`# Creado por «adarve schedule enable». Se elimina con «adarve schedule disable».
 [Unit]
 Description=Adarve: escaneo y superficie de ataque diarios
+# Con la red ya disponible: sin ella no llegaría el aviso al webhook. After solo
+# ordena; Wants hace que se espere.
+Wants=network-online.target
 After=network-online.target
 
 [Service]

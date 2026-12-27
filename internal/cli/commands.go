@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -31,7 +30,7 @@ func newInfoCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "info",
-		Short: "Mostrar la plataforma detectada, el perfil por defecto y las rutas",
+		Short: "Ver el sistema, el rol, el perfil y las rutas",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := loadConfig()
 			info := platform.Detect()
@@ -51,38 +50,36 @@ func newInfoCmd() *cobra.Command {
 				return enc.Encode(out)
 			}
 			s := stdoutStyle()
-			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			row := func(k, v string) { fmt.Fprintf(w, "  %s\t%s\n", s.Dim(k), v) }
-			fmt.Fprintln(os.Stdout)
+			row := func(k, v string) { fact(s, "  ", 19, k, v) }
+			say("\n")
 			row("Versión", version.String())
 			row("Equipo", info.Hostname)
 			row("Sistema", info.DisplayName())
 			if info.Build != "" {
-				row("Build", info.Build)
+				row("Compilación", info.Build)
 			}
 			if info.Kernel != "" {
 				row("Kernel", info.Kernel)
 			}
 			row("Arquitectura", info.Arch)
-			row("Rol", info.Role)
+			row("Rol", firstNonEmpty(report.RoleLabel(info.Role), info.Role))
 			if info.DomainJoined {
 				row("Dominio", info.Domain)
 			}
 			row("Etiquetas", strings.Join(info.Tags, ", "))
-			row("Administrador", map[bool]string{true: s.Green("sí"), false: s.Yellow("no (algunos controles no se podrán leer)")}[info.IsAdmin])
+			row("Con privilegios", map[bool]string{true: s.Green("sí"), false: s.Yellow("no: hay controles que no se podrán leer")}[info.IsAdmin])
 			if prof != nil {
 				row("Perfil por defecto", prof.ID+" · "+prof.Name)
 			}
-			row("Reglas aplicables", fmt.Sprint(len(cat.Select(info.Tags, profID(prof)))))
-			row("Probes disponibles", strings.Join(probes.Available(), ", "))
+			row("Controles", fmt.Sprint(len(cat.Select(info.Tags, profID(prof)))))
+			row("Tipos de consulta", strings.Join(probes.Available(), ", "))
 			row("Configuración", config.File())
 			row("Informes", repDir)
-			w.Flush()
-			fmt.Fprintln(os.Stdout)
+			say("\n")
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&asJSON, "json", false, "salida JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "en JSON")
 	return cmd
 }
 
@@ -96,13 +93,13 @@ func profID(p *rule.Profile) string {
 // ---- rules -----------------------------------------------------------------
 
 func newRulesCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "rules", Short: "Consultar y validar reglas"}
+	cmd := &cobra.Command{Use: "rules <orden>", Short: "Consultar los controles y comprobar reglas propias"}
 
 	var all bool
 	var profile string
 	list := &cobra.Command{
 		Use:   "list",
-		Short: "Listar las reglas aplicables a este equipo (o todas con --all)",
+		Short: "Ver los controles de este equipo, o todos con --all",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := loadConfig()
 			cat, err := loadCatalog(cfg)
@@ -128,18 +125,18 @@ func newRulesCmd() *cobra.Command {
 			for _, r := range rs {
 				tb.Row(r.ID, report.SeverityLabel(r.Severity), r.Category, r.Title)
 			}
-			tb.Write(os.Stdout)
-			fmt.Printf("\n%d reglas\n", len(rs))
+			tb.Write(stdout())
+			say("\n%s\n", count(len(rs), "control", "controles"))
 			return nil
 		},
 	}
-	list.Flags().BoolVar(&all, "all", false, "todas las plataformas y perfiles")
-	list.Flags().StringVarP(&profile, "profile", "p", "", "perfil")
+	list.Flags().BoolVar(&all, "all", false, "los de todos los sistemas y perfiles")
+	list.Flags().StringVarP(&profile, "profile", "p", "", profileUsage)
 
 	show := &cobra.Command{
 		Use:   "show <ID>",
-		Short: "Mostrar el detalle y la remediación de una regla",
-		Args:  cobra.ExactArgs(1),
+		Short: "Ver la ficha de un control: por qué importa y cómo se arregla",
+		Args:  argCount(1, 1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := loadConfig()
 			cat, err := loadCatalog(cfg)
@@ -148,7 +145,7 @@ func newRulesCmd() *cobra.Command {
 			}
 			r := cat.Rule(args[0])
 			if r == nil {
-				return fmt.Errorf("no existe la regla %s", args[0])
+				return fmt.Errorf("no existe el control %s (adarve rules list --all los enumera)", args[0])
 			}
 			printRule(r)
 			if e, expired := loadExceptions().Find(r.ID, platform.Detect().Hostname, time.Now()); e != nil {
@@ -157,15 +154,16 @@ func newRulesCmd() *cobra.Command {
 				if expired {
 					state = s.Yellow("caducada el " + e.Expires)
 				}
-				fmt.Printf("  %s %s · %s · %s\n\n", s.Bold("EXCEPCIÓN"), state, e.Owner, e.Reason)
+				say("  %s "+report.Hang+"%s · %s · %s\n\n", s.Bold("EXCEPCIÓN"), state, report.Clean(e.Owner), report.Clean(e.Reason))
 			}
 			return nil
 		},
 	}
 
 	lint := &cobra.Command{
-		Use:   "lint [directorio...]",
-		Short: "Validar el paquete oficial y, opcionalmente, reglas propias",
+		Use:   "lint [carpeta...]",
+		Short: "Comprobar que las reglas propias están bien escritas",
+		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := config.Default()
 			cfg.Rules.ExtraDirs = args
@@ -173,13 +171,13 @@ func newRulesCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf(report.Sym("✓")+" %d reglas y %d perfiles válidos\n", len(cat.Rules), len(cat.Profiles))
+			say("%s %d reglas y %d perfiles válidos\n", report.Sym("✓"), len(cat.Rules), len(cat.Profiles))
 			return nil
 		},
 	}
 	doc := &cobra.Command{
 		Use:   "doc",
-		Short: "Generar el catálogo de controles en Markdown (docs/06-catalogo-de-controles.md)",
+		Short: "Generar el catálogo en Markdown (docs/catalogo.md)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := loadConfig()
 			cat, err := loadCatalog(cfg)
@@ -194,7 +192,7 @@ func newRulesCmd() *cobra.Command {
 	return cmd
 }
 
-// writeCatalogMarkdown genera el catálogo de controles implementados.
+// writeCatalogMarkdown genera docs/catalogo.md entero.
 func writeCatalogMarkdown(w io.Writer, cat *rule.Catalog) {
 	groups := []struct {
 		title string
@@ -209,7 +207,6 @@ func writeCatalogMarkdown(w io.Writer, cat *rule.Catalog) {
 	}
 	sort.Slice(profiles, func(i, j int) bool { return profiles[i].ID < profiles[j].ID })
 
-	fmt.Fprintln(w, "<!-- Generado con \"adarve rules doc\". No editar a mano: edita las reglas en rules/. -->")
 	auto, manual := 0, 0
 	for _, r := range cat.Rules {
 		if len(r.Remediation.Actions) > 0 {
@@ -219,9 +216,21 @@ func writeCatalogMarkdown(w io.Writer, cat *rule.Catalog) {
 			manual++
 		}
 	}
-	fmt.Fprintf(w, "\n**%d controles** en el paquete oficial, **%d con corrección automática** (`adarve harden`) y **%d de revisión manual** (Adarve reúne la evidencia y el veredicto es tuyo; no cuentan en la puntuación). ⚡ = afecta al acceso remoto (requiere `--include-remote`).\n\n", len(cat.Rules), auto, manual)
-	fmt.Fprintln(w, "### Perfiles")
-	fmt.Fprintln(w)
+	fmt.Fprintf(w, `# Catálogo de controles
+
+<!-- Generado con "adarve rules doc". No lo edites a mano: cambia las reglas en rules/. -->
+
+Los %d controles que trae Adarve. %d los repara %s; los %d de revisión manual reúnen los datos y dejan el veredicto a una persona, sin contar en la puntuación. Para ver uno entero, con lo que mira, por qué importa y qué puede romper:
+
+%s
+adarve rules show LNX-SSH-001
+%s
+
+Los que dicen «acceso remoto» pueden cortarte el paso y solo se reparan con %s.
+
+## Perfiles
+
+`, len(cat.Rules), auto, "`adarve harden`", manual, "```bash", "```", "`--include-remote`")
 	fmt.Fprintln(w, "| Perfil | Nombre | Hereda de | Por defecto en |")
 	fmt.Fprintln(w, "|---|---|---|---|")
 	for _, p := range profiles {
@@ -240,20 +249,20 @@ func writeCatalogMarkdown(w io.Writer, cat *rule.Catalog) {
 			}
 			return rs[i].ID < rs[j].ID
 		})
-		fmt.Fprintf(w, "\n### %s (%d)\n", g.title, len(rs))
+		fmt.Fprintf(w, "\n## %s (%d)\n", g.title, len(rs))
 		cur := ""
 		for _, r := range rs {
 			if r.Category != cur {
 				cur = r.Category
-				fmt.Fprintf(w, "\n#### %s\n\n", cur)
-				fmt.Fprintln(w, "| ID | Control | Severidad | Perfiles | ATT&CK | Riesgo de rotura | Auto |")
+				fmt.Fprintf(w, "\n### %s\n\n", cur)
+				fmt.Fprintln(w, "| ID | Control | Severidad | Perfiles | ATT&CK | Riesgo de rotura | Lo repara |")
 				fmt.Fprintln(w, "|---|---|---|---|---|---|---|")
 			}
 			auto := ""
 			if len(r.Remediation.Actions) > 0 {
-				auto = "✓"
+				auto = "sí"
 				if r.Remediation.Safety == "remote-access" {
-					auto = "✓ ⚡"
+					auto = "sí, acceso remoto"
 				}
 			}
 			title := strings.ReplaceAll(r.Title, "|", "\\|")
@@ -269,35 +278,35 @@ func writeCatalogMarkdown(w io.Writer, cat *rule.Catalog) {
 
 func printRule(r *rule.Rule) {
 	s := stdoutStyle()
-	sec := func(t string) { fmt.Printf("\n  %s\n", s.Bold(strings.ToUpper(t))) }
+	sec := func(t string) { say("\n  %s\n", s.Bold(strings.ToUpper(t))) }
 	para := func(t string) {
-		for _, l := range strings.Split(strings.TrimSpace(t), "\n") {
-			fmt.Printf("  %s\n", l)
+		for l := range strings.Lines(strings.TrimSpace(t)) {
+			say("  %s\n", strings.TrimRight(l, "\n"))
 		}
 	}
-	fmt.Printf("\n  %s  %s\n", s.Cyan(s.Bold(r.ID)), s.Bold(r.Title))
-	fmt.Printf("  %s · %s · %s\n", report.SeverityLabel(r.Severity), r.Category, s.Dim(strings.Join(r.Platforms, ", ")))
+	say("\n  %s  %s\n", s.Cyan(s.Bold(r.ID)), s.Bold(r.Title))
+	say("  %s · %s · %s\n", report.SeverityLabel(r.Severity), r.Category, s.Dim(strings.Join(r.Platforms, ", ")))
 	if r.Check.Op == "manual" {
-		fmt.Printf("  %s\n", s.Cyan("Revisión manual: Adarve reúne la evidencia y el veredicto es tuyo. No cuenta en la puntuación."))
+		say("  %s\n", s.Cyan("Revisión manual: Adarve reúne los datos y el veredicto es tuyo. No cuenta en la puntuación."))
 	}
-	sec("Descripción")
+	sec("Qué comprueba")
 	para(r.Description)
 	if r.Rationale != "" {
 		sec("Por qué importa")
 		para(r.Rationale)
 	}
-	sec("Remediación")
+	sec("Cómo se arregla")
 	para(r.Remediation.Summary)
 	if r.Remediation.GPO != "" {
-		fmt.Printf("  %s %s\n", s.Dim("GPO:"), r.Remediation.GPO)
+		say("  %s "+report.Hang+"%s\n", s.Dim("GPO:"), r.Remediation.GPO)
 	}
 	if r.Remediation.Commands != "" {
-		fmt.Println()
-		for _, l := range strings.Split(strings.TrimRight(r.Remediation.Commands, "\n"), "\n") {
-			fmt.Printf("    %s\n", s.Green(l))
+		say("\n")
+		for l := range strings.Lines(strings.TrimRight(r.Remediation.Commands, "\n")) {
+			say("    %s\n", s.Green(report.Together(strings.TrimRight(l, "\n"))))
 		}
 	}
-	if n := len(r.Remediation.Actions); n > 0 {
+	if len(r.Remediation.Actions) > 0 {
 		cmdline := "adarve harden --rule " + r.ID + " --apply"
 		if w := rule.RiskWave(r.Remediation.BreakingRisk); w > 1 {
 			cmdline += fmt.Sprintf(" --wave %d", w)
@@ -305,15 +314,15 @@ func printRule(r *rule.Rule) {
 		if r.Remediation.Safety == "remote-access" {
 			cmdline += " --include-remote"
 		}
-		fmt.Printf("\n  %s %d acción(es) automática(s) · %s\n", s.Green("Corrección automática:"), n, s.Bold(cmdline))
+		say("\n  %s %s\n", s.Green("Lo repara Adarve:"), s.Bold(report.Together(cmdline)))
 	}
-	fmt.Printf("\n  %s %s", s.Dim("Riesgo de rotura:"), report.RiskLabel(r.Remediation.BreakingRisk))
+	risk := report.RiskLabel(r.Remediation.BreakingRisk)
 	if r.Remediation.RebootRequired {
-		fmt.Print(" · requiere reinicio")
+		risk += " · hay que reiniciar"
 	}
-	fmt.Println()
+	say("\n  %s %s\n", s.Dim("Riesgo de romper algo:"), risk)
 	if r.Impact != "" {
-		sec("Impacto")
+		sec("Antes de tocarlo")
 		para(r.Impact)
 	}
 	refs := r.References
@@ -332,10 +341,10 @@ func printRule(r *rule.Rule) {
 	if len(parts) > 0 {
 		sec("Referencias")
 		for _, p := range parts {
-			fmt.Printf("  %s\n", p)
+			say("  %s\n", p)
 		}
 	}
-	fmt.Printf("\n  %s %s · perfiles: %s\n\n", s.Dim("Fuente:"), r.Source, strings.Join(r.Profiles, ", "))
+	say("\n  %s %s · perfiles: %s\n\n", s.Dim("Fuente:"), r.Source, strings.Join(r.Profiles, ", "))
 }
 
 // ---- profiles ----------------------------------------------------------------
@@ -344,7 +353,7 @@ func newProfilesCmd() *cobra.Command {
 	var all bool
 	cmd := &cobra.Command{
 		Use:   "profiles",
-		Short: "Listar los perfiles de hardening disponibles",
+		Short: "Ver los perfiles disponibles",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := loadConfig()
 			cat, err := loadCatalog(cfg)
@@ -359,7 +368,7 @@ func newProfilesCmd() *cobra.Command {
 			def := cat.DefaultProfile(info.Tags)
 			s := stdoutStyle()
 			var tb report.Table
-			tb.Row(report.Styled("PERFIL", s.Bold), report.Styled("NOMBRE", s.Bold), report.Styled("HEREDA DE", s.Bold), report.Styled("REGLAS", s.Bold))
+			tb.Row(report.Styled("PERFIL", s.Bold), report.Styled("NOMBRE", s.Bold), report.Styled("INCLUYE", s.Bold), report.Styled("CONTROLES", s.Bold))
 			for _, p := range cat.ProfilesFor(tags) {
 				id := report.Styled(p.ID, nil)
 				if def != nil && p.ID == def.ID {
@@ -371,11 +380,11 @@ func newProfilesCmd() *cobra.Command {
 				}
 				tb.Row(id, p.Name, strings.Join(p.Extends, ", "), strconv.Itoa(n))
 			}
-			tb.Write(os.Stdout)
+			tb.Write(stdout())
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&all, "all", false, "incluir perfiles de otras plataformas")
+	cmd.Flags().BoolVar(&all, "all", false, "también los de otros sistemas")
 	return cmd
 }
 
@@ -414,27 +423,23 @@ func newUpdateCmd() *cobra.Command {
 	var wanted, repo, releasesURL string
 	cmd := &cobra.Command{
 		Use:   "update",
-		Short: "Actualizar Adarve (y su paquete de reglas) a la última versión",
-		Long: `Descarga la última release, verifica la firma de sus sumas y la suma SHA-256
-del archivo, y sustituye el binario.
-Las reglas oficiales van incrustadas en el binario, así que también se actualizan.
+		Short: "Actualizar Adarve y sus reglas",
+		Long: `Descarga la última versión de Adarve, comprueba su firma y su suma SHA-256 y
+sustituye el programa. Las reglas oficiales van dentro, así que también se
+actualizan.
 
-Origen: https://github.com/<repo>/releases, o un espejo interno (siempre
-HTTPS) con --releases-url, update.releases_url en config.yaml o la variable
-ADARVE_RELEASES_URL. Con privilegios, las variables ADARVE_RELEASES_URL y
-ADARVE_REPO se ignoran salvo con --trust-env: cualquier programa del
-usuario podría fijarlas para que el administrador instale su binario.`,
+La busca en las releases de GitHub. Para usar un espejo interno, siempre por
+HTTPS: --releases-url, o update.releases_url en config.yaml.`,
 		Example: `  adarve update
-  adarve update --check
-  adarve update --version v0.3.2          # una versión concreta, también anterior
-  adarve update --releases-url https://mirror.interno/adarve/releases`,
+  adarve update --check             # solo mirar si la hay
+  adarve update --version v1.0.0    # una concreta, también anterior`,
 		RunE: func(cmd *cobra.Command, _ []string) (err error) {
 			if pause {
 				// Ventana de administrador abierta por la elevación: que no
 				// se cierre antes de poder leer el resultado.
 				defer func() {
 					if err != nil {
-						fmt.Fprintln(os.Stderr, "error:", err)
+						sayErr("error: %v\n", err)
 						code := 1
 						var ee *ExitError
 						if errors.As(err, &ee) {
@@ -442,7 +447,7 @@ usuario podría fijarlas para que el administrador instale su binario.`,
 						}
 						err = &ExitError{Code: code}
 					}
-					fmt.Print("\n  Pulsa Intro para cerrar esta ventana…")
+					say("\n  Pulsa Intro para cerrar esta ventana…")
 					_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 				}()
 			}
@@ -464,21 +469,21 @@ usuario podría fijarlas para que el administrador instale su binario.`,
 				// Versión concreta: no depende de "latest" (que GitHub cachea
 				// unos minutos tras publicar) y permite volver atrás.
 				if !selfupdate.ValidTag(wanted) {
-					return fmt.Errorf("--version %q no es una versión válida (ejemplo: v0.3.2)", wanted)
+					return fmt.Errorf("--version %q no es una versión válida (ejemplo: v1.0.0)", wanted)
 				}
 				target = "v" + strings.TrimPrefix(wanted, "v")
-				fmt.Printf("  Versión instalada: %s · versión pedida: %s\n", current, target)
+				say("  Versión instalada: %s · versión pedida: %s\n", current, target)
 			} else {
-				fmt.Printf("  Comprobando %s …\n", src.Base())
+				say("  Comprobando %s …\n", src.Base())
 				target, err = src.Latest(ctx)
 				if err != nil {
 					return fmt.Errorf("no se pudo consultar la última versión: %w", err)
 				}
-				fmt.Printf("  Versión instalada: %s · última publicada: %s\n", current, target)
+				say("  Versión instalada: %s · última publicada: %s\n", current, target)
 			}
 			install, msg := planUpdate(current, target, wanted != "", force)
 			if !install {
-				fmt.Printf("  %s %s\n", s.Green(report.Sym("✓")), msg)
+				say("  %s %s\n", s.Green(report.Sym("✓")), msg)
 				return nil
 			}
 			if wanted != "" {
@@ -495,13 +500,23 @@ usuario podría fijarlas para que el administrador instale su binario.`,
 				if wanted != "" {
 					line += " --version " + target
 				}
+				// Sin el origen pedido, la instalaría de otro sitio.
+				if repo != "" {
+					line += " --repo " + quoteArg(repo)
+				}
+				if releasesURL != "" {
+					line += " --releases-url " + quoteArg(releasesURL)
+				}
+				if insecure {
+					line += " --insecure"
+				}
 				if force {
 					line += " --force"
 				}
-				fmt.Printf("  %s %s Para instalarla: %s\n", s.Yellow(report.Sym("↑")), msg, line)
+				say("  %s %s Para instalarla: %s\n", s.Yellow(report.Sym("↑")), msg, s.Bold(report.Together(line)))
 				return nil
 			}
-			fmt.Printf("  %s\n", msg)
+			say("  %s\n", msg)
 			// En Windows, Adarve vive en Program Files: sin elevar no se puede
 			// sustituir. En vez de fallar al final, se repite la actualización
 			// en una ventana de administrador (como hace el instalador) y se
@@ -524,8 +539,8 @@ usuario podría fijarlas para que el administrador instale su binario.`,
 				if gf.noColor {
 					args = append(args, "--no-color")
 				}
-				fmt.Printf("  %s %s solo lo puede modificar un administrador.\n", s.Yellow("!"), dir)
-				fmt.Println("    Se abre una ventana de administrador para terminar la actualización (acepta el aviso de Windows).")
+				say("  %s %s solo lo puede modificar un administrador.\n", s.Yellow("!"), dir)
+				say("    Se abre una ventana de administrador para terminar la actualización (acepta el aviso de Windows).\n")
 				code, err := relaunchElevated(args)
 				if err != nil {
 					return err
@@ -533,33 +548,33 @@ usuario podría fijarlas para que el administrador instale su binario.`,
 				if code != 0 {
 					return &ExitError{Code: code, Msg: fmt.Sprintf("la actualización en la ventana de administrador terminó con el código %d", code)}
 				}
-				fmt.Printf("  %s Actualizado a %s\n", s.Green(report.Sym("✓")), target)
+				say("  %s Actualizado a %s\n", s.Green(report.Sym("✓")), target)
 				return nil
 			}
-			fmt.Printf("  Descargando %s …\n", selfupdate.AssetName(runtimeGOOS(), runtimeGOARCH()))
+			say("  Descargando %s …\n", selfupdate.AssetName(runtimeGOOS(), runtimeGOARCH()))
 			bin, tmp, signed, err := src.Download(ctx, target)
 			if err != nil {
 				return err
 			}
 			defer os.RemoveAll(tmp)
 			if signed {
-				fmt.Printf("  %s Firma de la release y suma SHA-256 verificadas\n", s.Green(report.Sym("✓")))
+				say("  %s Firma y suma SHA-256 comprobadas\n", s.Green(report.Sym("✓")))
 			} else {
-				fmt.Printf("  %s Release sin firma (--insecure): solo se ha verificado la suma SHA-256\n", s.Yellow("!"))
+				say("  %s Versión sin firma (--insecure): solo se ha comprobado la suma SHA-256\n", s.Yellow("!"))
 			}
-			if err := selfupdate.Apply(bin); err != nil {
+			if err := selfupdate.Apply(bin, target); err != nil {
 				return err
 			}
-			fmt.Printf("  %s Actualizado a %s\n", s.Green(report.Sym("✓")), target)
+			say("  %s Actualizado a %s\n", s.Green(report.Sym("✓")), target)
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&check, "check", false, "solo comprobar si hay una versión nueva")
-	cmd.Flags().BoolVar(&force, "force", false, "reinstalar aunque no haya versión nueva (o sustituir una compilación de desarrollo)")
-	cmd.Flags().StringVar(&wanted, "version", "", "instalar una versión concreta (p. ej. v0.3.2), también anterior")
-	cmd.Flags().StringVar(&repo, "repo", "", "repositorio de GitHub (owner/nombre)")
-	cmd.Flags().StringVar(&releasesURL, "releases-url", "", "espejo interno de releases (https://…)")
-	cmd.Flags().BoolVar(&insecure, "insecure", false, "aceptar una release sin firma (las anteriores a la v0.5); una firma inválida se rechaza siempre")
+	cmd.Flags().BoolVar(&check, "check", false, "solo mirar si hay una versión nueva")
+	cmd.Flags().StringVar(&wanted, "version", "", "instalar esta `versión`, aunque sea anterior")
+	cmd.Flags().BoolVar(&force, "force", false, "instalarla aunque ya la tengas, o en lugar de una compilación de desarrollo")
+	cmd.Flags().StringVar(&releasesURL, "releases-url", "", "`dirección` de un espejo interno de las releases (https://…)")
+	cmd.Flags().StringVar(&repo, "repo", "", "otro `repositorio` de GitHub (dueño/nombre)")
+	cmd.Flags().BoolVar(&insecure, "insecure", false, "admitir una versión sin firma, las anteriores a la v1.0.0; una firma que no cuadra se rechaza siempre")
 	cmd.Flags().BoolVar(&pause, "pause", false, "esperar a Intro al terminar (ventana abierta por la elevación)")
 	_ = cmd.Flags().MarkHidden("pause")
 	return cmd
@@ -570,30 +585,47 @@ usuario podría fijarlas para que el administrador instale su binario.`,
 func newInitCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "init",
-		Short: "Preparar directorios y configuración (lo ejecuta el instalador)",
+		Short: "Crear las carpetas y config.yaml (lo hace el instalador)",
+		Long: `Crea las carpetas de Adarve y config.yaml, con permisos para que solo las
+cambie un administrador. Lo que ya existe se respeta; si alguien más podía
+modificarlo, se aparta con otro nombre para que lo revises.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := canInit(probes.Privileged()); err != nil {
+				return err
+			}
 			selfupdate.CleanupOld()
-			if probes.Privileged() {
-				// Si las carpetas ya existían con permisos inseguros, aparta
-				// los ficheros que otro usuario pudo dejar antes de
-				// restringirlas (si no, se volverían de confianza).
-				if err := secureDataDirs(); err != nil {
-					return err
-				}
+			// Si las carpetas ya existían con permisos inseguros, aparta los
+			// ficheros que otro usuario pudo dejar antes de restringirlas (si
+			// no, se volverían de confianza).
+			if err := secureDataDirs(); err != nil {
+				return err
 			}
 			res, err := config.Init()
 			if err != nil {
-				return fmt.Errorf("init: %w (¿se ejecuta como administrador/root?)", err)
+				return fmt.Errorf("init: %w", err)
 			}
 			s := stdoutStyle()
 			sort.Strings(res.Created)
 			for _, c := range res.Created {
-				fmt.Printf("  %s creado %s\n", s.Green("+"), c)
+				say("  %s creado %s\n", s.Green("+"), c)
 			}
-			fmt.Printf("  %s Adarve preparado · configuración: %s\n", s.Green(report.Sym("✓")), res.Config)
+			if res.Relocated {
+				say("  %s actualizadas las rutas de Bastion en %s\n", s.Green("+"), res.Config)
+			}
+			say("  %s Adarve preparado · configuración: %s\n", s.Green(report.Sym("✓")), res.Config)
 			return nil
 		},
 	}
+}
+
+// canInit exige privilegios para crear las carpetas del sistema. En Windows
+// cualquier usuario puede crear una en %ProgramData%: quedaría a su nombre y
+// Adarve no podría fiarse de ella.
+func canInit(privileged bool) error {
+	if privileged || config.Env("HOME") != "" {
+		return nil
+	}
+	return fmt.Errorf("crear las carpetas del sistema requiere privilegios. %s", report.AdminHint(platform.Detect().Family))
 }
 
 // ---- version --------------------------------------------------------------------
@@ -602,7 +634,7 @@ func newVersionCmd() *cobra.Command {
 	var short bool
 	cmd := &cobra.Command{
 		Use:   "version",
-		Short: "Mostrar la versión",
+		Short: "Ver la versión",
 		Run: func(cmd *cobra.Command, _ []string) {
 			if short {
 				fmt.Println(version.Version)
@@ -611,7 +643,7 @@ func newVersionCmd() *cobra.Command {
 			fmt.Println(version.String())
 		},
 	}
-	cmd.Flags().BoolVar(&short, "short", false, "solo el número de versión")
+	cmd.Flags().BoolVar(&short, "short", false, "solo el número")
 	return cmd
 }
 

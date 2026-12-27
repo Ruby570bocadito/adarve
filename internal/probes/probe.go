@@ -25,6 +25,16 @@ type Observation struct {
 	Fields map[string]any
 	// Source describe de dónde sale el dato, para la evidencia del informe.
 	Source string
+	// Variants son los valores que el dato toma solo para algunas conexiones
+	// (los bloques Match de sshd). El motor los juzga si el general cumple.
+	Variants []Variant
+}
+
+// Variant es un valor que solo vale en ciertos casos.
+type Variant struct {
+	Value  any
+	When   string // la condición, como está escrita
+	Anyone bool   // le puede tocar a cualquiera
 }
 
 // Probe es un recolector de solo lectura.
@@ -134,13 +144,18 @@ var Known = map[string]string{
 	"file_regex":   "all",
 	"file_kv":      "all",
 	// linux
-	"sysctl":  "linux",
-	"file":    "linux",
-	"sshd":    "linux",
-	"kmod":    "linux",
-	"systemd": "linux",
-	"mount":   "linux",
-	"package": "linux",
+	"sysctl":     "linux",
+	"file":       "linux",
+	"sshd":       "linux",
+	"kmod":       "linux",
+	"systemd":    "linux",
+	"mount":      "linux",
+	"package":    "linux",
+	"sudoers":    "linux",
+	"accounts":   "linux",
+	"apt_config": "linux",
+	// Lo registra internal/surface, que es quien sabe evaluar las reglas.
+	"firewall": "linux",
 	// windows
 	"registry": "windows",
 	"secpol":   "windows",
@@ -168,6 +183,8 @@ func (p Params) String(key string) string {
 		return v
 	case nil:
 		return ""
+	case float64: // un número leído de JSON: 201326592, no 2.01326592e+08
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	default:
 		return fmt.Sprint(v)
 	}

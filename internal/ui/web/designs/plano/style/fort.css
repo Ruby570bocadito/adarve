@@ -1,0 +1,159 @@
+/* El plano. Los grosores van en píxeles de pantalla, sea cual sea el tamaño del dibujo. */
+.fort { --wing: 98px; container: fort / inline-size; width: 100%; }
+.fort-sheet { --wide: 100cqi; position: relative; width: var(--wide); aspect-ratio: 1; margin-inline: auto; }
+.fort-drawing, .fort-links { display: block; width: 100%; height: 100%; overflow: visible; }
+.fort-drawing path, .fort-links path, .mark path { vector-effect: non-scaling-stroke; fill: none; stroke-linejoin: miter; }
+.works .slope { stroke: var(--faint); stroke-width: .6px; }
+.works .way { stroke: var(--stroke); stroke-width: .6px; }
+.works .ditch { stroke: var(--ink); stroke-width: .8px; }
+.works .fill { stroke: var(--stroke); stroke-width: .55px; }
+.works .thin { stroke: var(--ink); stroke-width: .8px; }
+.works .thick { stroke: var(--ink); stroke-width: 1.5px; }
+.works .lead { stroke: var(--stroke); stroke-width: .8px; }
+.fort .sector { fill: transparent; pointer-events: all; }
+:is(.has-names, .has-letters) .sector { cursor: pointer; }
+.cota path { stroke: var(--ink); stroke-width: 1px; }
+.cota text { fill: var(--ink); font-weight: 600; font-size: 14px; }
+
+/* Las marcas: las mismas en las piedras del plano y al lado de cada control en las listas. */
+.stone .body, .mark .body { fill: var(--ink); }
+.stone .gap, .mark .gap { fill: var(--medium); }
+.sev-critical .gap { fill: var(--critical); }
+.sev-high .gap { fill: var(--high); }
+.sev-low .gap { fill: var(--low); }
+.sev-info .gap { fill: var(--stroke); }
+.stone .lines, .mark .lines { stroke: var(--ink); stroke-width: .9px; }
+.is-manual .lines, .mark-manual .lines { stroke-width: 3.2px; stroke-linecap: square; }
+.is-exception .body, .is-manual .body, .is-skipped .body, .is-error .body, .is-wait .body,
+.mark-exception .body, .mark-manual .body, .mark-skipped .body, .mark-error .body, .mark-na .body, .mark-wait .body { fill: var(--sheet); stroke: var(--ink); stroke-width: .9px; }
+.is-skipped .body, .mark-skipped .body { stroke-dasharray: 2 1.6; }
+.is-wait .body, .mark-na .body, .mark-wait .body { stroke: var(--faint); }
+.mark-next .body { fill: var(--next); stroke: var(--next-line); stroke-width: 1px; }
+.mark { width: 10px; height: 16px; flex: none; overflow: visible; }
+.marked { display: inline-flex; gap: var(--s2); white-space: nowrap; vertical-align: top; }
+.marked .mark { margin-top: 3px; }
+
+.stone .body, .stone .lines, .stone .gap { transition: opacity var(--quick) linear; }
+.stone .gap { opacity: 0; }
+.stone.is-fail .gap { opacity: 1; }
+.stone.is-fail .body { opacity: 0; }
+/* Lo que se arreglaría encaja en su hueco; la vuelta al recinto dura lo que un parpadeo. */
+.stone .next { fill: var(--next); stroke: var(--next-line); stroke-width: 1px; opacity: 0; transform: scale(.2); transform-box: fill-box; transform-origin: center; transition: opacity 90ms linear, transform var(--quick) var(--ease); }
+.stone.is-next .next { opacity: 1; transform: none; transition: opacity 60ms linear calc(var(--turn) * 110ms), transform var(--settle) var(--spring) calc(var(--turn) * 110ms); }
+.stone.is-next .gap { opacity: 0; }
+.stone .ring { stroke: var(--ink); stroke-width: 1.5px; }
+
+.fort-links { position: absolute; inset: 0; pointer-events: none; }
+.fort-links a { pointer-events: auto; outline: none; }
+.fort-links path { fill: transparent; pointer-events: all; }
+.fort-links a:focus-visible path { stroke: var(--ink); stroke-width: 2px; }
+
+.fort-plaza { position: absolute; left: var(--x); top: var(--y); transform: translate(-50%, -50%); text-align: center; pointer-events: none; }
+.fort-plaza > * { pointer-events: auto; }
+
+/* Del contorno al borde de la lámina: un nombre que no quepa ahí se corta y se lee entero en la cartela. */
+.fort-names li { position: absolute; left: var(--x); top: var(--y); max-width: calc((100cqi - var(--wide)) / 2 + 100% - var(--x)); transform: translateY(-50%); }
+.fort-names .is-left { left: auto; right: calc(100% - var(--x)); max-width: calc((100cqi - var(--wide)) / 2 + var(--x)); text-align: right; }
+.fort-names a { display: block; padding: 1px 4px; margin-inline: -4px; line-height: 17px; text-decoration: none; white-space: nowrap; }
+.fort-name { display: block; overflow: hidden; text-overflow: ellipsis; font-weight: 500; font-stretch: 88%; font-size: var(--t-note); }
+.fort-tally { display: block; color: var(--ink-3); font-size: var(--t-small); font-stretch: 92%; }
+.fort-names a:hover .fort-name, .fort-names a.is-at .fort-name { text-decoration: underline; text-underline-offset: 3px; }
+.fort-letters span, .letter { font-weight: 600; font-size: var(--t-small); line-height: 16px; }
+.fort-letters span { position: absolute; left: var(--x); top: var(--y); transform: translate(-50%, -50%); }
+.fort-letters { display: none; }
+.has-letters .fort-letters { display: block; }
+.has-names .fort-sheet { --wide: min(100cqi - 2 * var(--wing), var(--tall, 560px)); }
+/* La escala va en el renglón de la cartela, a la medida del dibujo. */
+.fort-scale { position: absolute; right: calc(-1 * var(--wing)); top: calc(100% + 11px); width: var(--len); color: var(--ink-3); font-size: var(--t-small); line-height: 16px; text-align: center; white-space: nowrap; }
+.fort-scale i { display: block; height: 5px; margin-bottom: 2px; border: 1px solid var(--stroke); border-top: 0; }
+
+/* El sitio de un control: solo el trazado y, en su círculo, el lienzo donde está. */
+.is-place .works :is(.slope, .way, .fill, .thin) { display: none; }
+.is-place .works .thick { stroke-width: 1px; }
+.is-place .wall:not(.is-here) .stone { opacity: .28; }
+.spot { fill: none; stroke: var(--ink); stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+
+/* Donde la cartela ocupa todo el renglón, la escala sobra: los números ya van en los rótulos. */
+@container fort (max-width: 740px) { .fort-scale { display: none; } }
+/* Sin sitio para los rótulos, letras: el índice va en la lista de categorías. */
+@container fort (max-width: 619px) {
+  .fort-names, .fort-links, .fort .lead { display: none; }
+  .fort-letters { display: block; }
+  .has-names .fort-sheet { --wide: min(100cqi, var(--tall, 560px)); }
+  .fort .cota text { display: none; }
+  /* La cartela amarilla no puede tapar las letras; qué ola es ya lo dice su casilla. */
+  .fort-plaza { --fit: .4; }
+  .has-names .plaza-what { display: none; }
+}
+
+.legend { display: flex; flex-wrap: wrap; align-items: center; align-content: center; gap: 2px var(--s4); min-height: 40px; font-size: var(--t-small); color: var(--ink-2); }
+.legend li { display: inline-flex; align-items: center; gap: 6px; }
+.legend .mark { height: 13px; width: 8px; }
+.legend.is-reading { flex-wrap: nowrap; align-items: start; gap: var(--s3); color: var(--ink); font-size: var(--t-body); }
+.legend.is-reading .mark { height: 16px; width: 10px; margin-top: 3px; }
+.legend-place { display: grid; }
+.legend-place > * { grid-area: 1 / 1; }
+.legend.is-away { visibility: hidden; }
+.legend.is-reading p { display: grid; min-width: 0; }
+.legend.is-reading b { font-weight: 600; overflow-wrap: anywhere; text-wrap: pretty; }
+
+.wall-list a { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 0 var(--s2); min-height: 28px; text-decoration: none; }
+.wall-list a:hover, .wall-list [aria-current] { background: var(--wash); }
+.wall-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wall-tally { color: var(--ink-3); font-size: var(--t-small); text-align: right; }
+.wall-strip { display: none; }
+
+/* Las puertas: la misma muralla, con el camino de cada puerto. */
+.gates .front-wall { fill: var(--ink); stroke: var(--sheet); stroke-width: .8px; }
+.gates .road-bed { fill: var(--sheet); }
+.road { stroke: var(--ink); stroke-width: 1px; }
+.reach-unknown .road { stroke-dasharray: 3 2; }
+.gates .road-head { fill: var(--ink); }
+.road-stop { stroke: var(--ink); stroke-width: 1.5px; }
+.gates .front-gate { fill: var(--sheet); stroke: var(--ink); stroke-width: 1px; }
+.gates .breach { fill: var(--medium); }
+.gates .breach.sev-critical { fill: var(--critical); }
+.gates .breach.sev-high { fill: var(--high); }
+.gates .breach.sev-low { fill: var(--low); }
+.gates .breach.sev-info { fill: var(--stroke); }
+.fort-drawing .front-hit { stroke: transparent; stroke-width: 34px; pointer-events: stroke; }
+.front.is-at .road { stroke-width: 2.4px; }
+.gates .front-next { fill: var(--next); stroke: var(--next-line); stroke-width: 1px; opacity: 0; transform: scale(.2); transform-box: fill-box; transform-origin: center; transition: opacity 90ms linear, transform var(--quick) var(--ease); }
+.is-next .front-next { opacity: 1; transform: none; transition: opacity 60ms linear, transform var(--settle) var(--spring); }
+.is-next .breach, .is-next .road-head { opacity: 0; }
+/* Del final del camino al centro del rótulo: un respiro y la mitad de lo que ocupa en esa dirección. */
+.gate-names li { --out: calc(5px + max(var(--mx), -1 * var(--mx)) * var(--n) * .5ch + max(var(--my), -1 * var(--my)) * (var(--l) * 8px - 3px)); position: absolute; left: calc(var(--x) + var(--mx) * var(--out)); top: calc(var(--y) + var(--my) * var(--out)); transform: translate(-50%, -50%); font: 500 12px/16px var(--mono); text-align: center; white-space: nowrap; }
+.gate-names .is-at { text-decoration: underline; text-underline-offset: 3px; }
+
+/* El camino de una fila: el foso y el muro siguen de una a otra. */
+.lane { position: relative; display: block; width: 92px; height: 100%; }
+.lane i { position: absolute; display: block; }
+.lane::before { content: ""; position: absolute; inset: 0 auto -1px 32px; width: 10px; border-inline: 1px solid var(--stroke); }
+.lane::after { content: ""; position: absolute; inset: 0 auto -1px 56px; width: 6px; background: var(--ink); }
+.lane-road { left: 0; top: calc(50% - 2.5px); height: 5px; width: 56px; z-index: 1; border-block: 1px solid var(--ink); background: var(--paper, var(--sheet)); }
+.lane-open .lane-road { width: 76px; z-index: 3; }
+.lane-filtered .lane-road { width: 27px; }
+.lane-local .lane-road { display: none; }
+.lane-unknown .lane-road { border-block-style: dashed; }
+.lane-gate { left: 56px; top: calc(50% - 6px); width: 6px; height: 12px; z-index: 2; background: var(--paper, var(--sheet)); }
+:is(.lane-limited, .lane-unknown) .lane-gate { border: 1px solid var(--ink); }
+:is(.lane-filtered, .lane-local) .lane-gate { display: none; }
+.lane-end { z-index: 3; top: calc(50% - 5px); height: 10px; }
+.lane-open .lane-end { left: 75px; width: 9px; background: var(--ink); clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.lane-filtered .lane-end { left: 26px; width: 2px; background: var(--ink); }
+.lane-local .lane-end { left: 74px; top: calc(50% - 3px); width: 6px; height: 6px; background: var(--ink); }
+.lane-breach { z-index: 4; left: 56px; top: calc(50% - 7px); height: 14px; width: 14px; background: var(--medium); clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.lane-breach.sev-critical { width: 26px; background: var(--critical); }
+.lane-breach.sev-high { width: 20px; background: var(--high); }
+.lane-breach.sev-low { width: 9px; background: var(--low); }
+.lane:has(.lane-breach) .lane-end { display: none; }
+.lane-open:has(.lane-breach) .lane-road { width: 56px; }
+.lane.is-next .lane-gate { background: var(--next); border: 1px solid var(--next-line); z-index: 5; }
+.lane.is-next :is(.lane-breach, .lane-end) { display: none; }
+.lane.is-next .lane-road { width: 56px; }
+.lane-mark { position: relative; width: 70px; height: 14px; overflow: hidden; }
+.lane-mark .lane { position: absolute; inset: 0 auto 0 -14px; }
+.is-drawn .wall:not(.is-here) .stone { opacity: 1; }
+/* Solo se leen los sitios señalados: el resto del muro queda detrás. */
+.is-spotted .stone { opacity: .3; }
+.is-spotted .stone:is(.is-here, .is-at) { opacity: 1; }

@@ -27,7 +27,13 @@ func icacls(args ...string) error {
 // suyo. Por eso, además de fijar los permisos de la carpeta, se pasa la
 // propiedad de todo a Administradores y se restablecen los permisos de su
 // contenido para que solo hereden los de la carpeta.
+//
+// Sin privilegios (un ADARVE_HOME propio) no hace nada, como en Linux: la
+// propiedad no se puede ceder y la carpeta es del usuario.
 func restrictPermissions(dir string) error {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return nil
+	}
 	if err := icacls(dir, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"); err != nil {
 		return err
 	}

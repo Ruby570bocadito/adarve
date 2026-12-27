@@ -1,6 +1,6 @@
 # config.yaml · config.Config · yaml
 # configuración (config.yaml)
-# Generado por internal/compat (go test ./internal/compat -update). Ver docs/16-formatos-y-compatibilidad.md.
+# Generado por internal/compat (go test ./internal/compat -update). Ver docs/formatos.md.
 notify.format: texto (opcional)
 notify.webhook: texto (opcional)
 notify.when: texto (opcional)

@@ -55,6 +55,89 @@ func parseProcNet(content, proto string, v6 bool) []procSocket {
 	return out
 }
 
+// wslLocal son las direcciones que WSL pone en la interfaz de bucle (la de su
+// DNS, 10.255.255.254): solo las usa el propio equipo. Fuera de WSL no vale lo
+// mismo: a una IP virtual puesta en lo (LVS, anycast) sí se llega desde la red.
+func wslLocal(kernel string, lo []net.Addr) map[string]bool {
+	if !strings.Contains(strings.ToLower(kernel), "microsoft") {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, a := range lo {
+		if n, ok := a.(*net.IPNet); ok {
+			out[n.IP.String()] = true
+		}
+	}
+	return out
+}
+
+// hasIPv6 indica si el equipo tiene alguna dirección IPv6 en la red.
+func hasIPv6(addrs []net.Addr) bool {
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() == nil && !n.IP.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultInterfaces saca de /proc/net/route las interfaces con la ruta por
+// defecto: las que dan a la red.
+func defaultInterfaces(route string) []string {
+	var out []string
+	for _, l := range strings.Split(route, "\n") {
+		if f := strings.Fields(l); len(f) > 7 && f[1] == "00000000" && f[7] == "00000000" {
+			out = appendOnce(out, f[0])
+		}
+	}
+	return out
+}
+
+// parseSocketUnits interpreta "systemctl show *.socket" (Id, Listen y
+// Triggers) y devuelve el servicio que atiende cada puerto ("tcp/22"). Con
+// Accept=yes no hay servicio en Triggers: cada conexión arranca una copia de la
+// plantilla del mismo nombre.
+func parseSocketUnits(out string) map[string]string {
+	units := map[string]string{}
+	for _, block := range strings.Split(out, "\n\n") {
+		var id, triggers string
+		var ports []string
+		for _, l := range strings.Split(block, "\n") {
+			k, v, _ := strings.Cut(strings.TrimSpace(l), "=")
+			switch k {
+			case "Id":
+				id = v
+			case "Triggers":
+				triggers = v
+			case "Listen": // "0.0.0.0:22 (Stream)", "/run/x.sock (Stream)"
+				addr, kind, _ := strings.Cut(v, " ")
+				proto := map[string]string{"(Stream)": "tcp", "(Datagram)": "udp"}[kind]
+				if _, port, err := net.SplitHostPort(addr); err == nil && proto != "" {
+					ports = append(ports, proto+"/"+port)
+				}
+			}
+		}
+		service := strings.TrimSuffix(id, ".socket") + "@0.service"
+		if f := strings.Fields(triggers); len(f) > 0 {
+			service = f[0]
+		}
+		for _, p := range ports {
+			units[p] = service
+		}
+	}
+	return units
+}
+
+// parseExecStart saca el ejecutable de "ExecStart={ path=/usr/sbin/sshd ; …".
+func parseExecStart(out string) string {
+	_, rest, ok := strings.Cut(out, "path=")
+	if !ok {
+		return ""
+	}
+	p, _, _ := strings.Cut(rest, " ;")
+	return strings.TrimSpace(p)
+}
+
 // decodeProcAddr convierte "0100007F:0016" en ("127.0.0.1", 22). Las
 // direcciones van en el orden de bytes del equipo, palabra a palabra de
 // 32 bits (little-endian en x86 y ARM).
@@ -427,8 +510,8 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
-// parsePSFirewall interpreta la consulta PowerShell "firewall_policy"
-// (HNetCfg.FwPolicy2: perfiles y reglas de entrada habilitadas).
+// parsePSFirewall interpreta las consultas PowerShell "firewall_policy"
+// (perfiles y reglas de entrada habilitadas) y "firewall_profiles".
 func parsePSFirewall(data map[string]any) *Firewall {
 	fw := &Firewall{}
 	for _, it := range asList(data["profiles"]) {
@@ -438,7 +521,7 @@ func parsePSFirewall(data map[string]any) *Firewall {
 		}
 		bit := int(num(m["Bit"]))
 		fw.Profiles = append(fw.Profiles, FirewallProfile{Name: profileNames[bit], Bit: bit,
-			Enabled: truthy(m["Enabled"]), BlockInbound: truthy(m["BlockInbound"]), Active: truthy(m["Active"])})
+			Enabled: truthy(m["Enabled"]), BlockInbound: truthy(m["BlockInbound"]), BlockAll: truthy(m["BlockAll"]), Active: truthy(m["Active"])})
 	}
 	for _, it := range asList(data["rules"]) {
 		m, ok := it.(map[string]any)

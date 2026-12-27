@@ -6,33 +6,13 @@
 #
 #    curl -fsSL https://raw.githubusercontent.com/Ruby570bocadito/adarve/main/scripts/install.sh | sudo bash
 #
-#  Con opciones:
+#  Las opciones están en usage, justo debajo de main (y con --help).
 #
-#    curl -fsSL .../install.sh | sudo bash -s -- --no-scan
-#    curl -fsSL .../install.sh | sudo bash -s -- --version v0.2.0
-#    curl -fsSL .../install.sh | sudo bash -s -- --uninstall
-#
-#  Opciones:
-#    --version <tag>        versión concreta (por defecto: la última)
-#    --no-scan              no lanzar el primer escaneo
-#    --force                reinstalar aunque ya esté en la última versión
-#    --local <archivo>      instalar desde un .tar.gz local (sin conexión; necesita
-#                           checksums.txt en la misma carpeta)
-#    --insecure             instalar aunque la release no esté firmada (las
-#                           anteriores a la v0.5) o, con --local, aunque no haya
-#                           checksums.txt; una firma inválida se rechaza siempre
-#    --repo <owner/nombre>  repositorio de GitHub
-#    --releases-url <url>   espejo interno de releases (https://…)
-#    --prefix <dir>         directorio del binario (por defecto /usr/local/bin)
-#    --uninstall [--purge]  desinstalar (con --purge borra también config e informes)
-#
-#  Variables equivalentes: ADARVE_VERSION, ADARVE_NO_SCAN=1, ADARVE_REPO,
-#  ADARVE_RELEASES_URL, ADARVE_PREFIX.
-#
-#  Seguridad: antes de instalar se comprueba la firma de checksums.txt
-#  (checksums.txt.sig, con la clave pública de abajo) y la suma SHA-256 del
-#  archivo descargado. Si prefieres revisar el script antes de
-#  ejecutarlo: descárgalo, léelo y ejecútalo con "sudo bash install.sh".
+#  Seguridad: antes de instalar se comprueban la firma de checksums.txt
+#  (checksums.txt.sig, con las claves públicas de release_keys), la suma
+#  SHA-256 del archivo descargado y que el binario sea el de la versión pedida.
+#  Si prefieres revisar el script antes de ejecutarlo: descárgalo, léelo y
+#  ejecútalo con "sudo bash install.sh".
 # =============================================================================
 
 # Todo va dentro de main(): si la descarga se corta a medias, bash no
@@ -63,7 +43,7 @@ main() {
       --uninstall)    UNINSTALL=1; shift ;;
       --purge)        PURGE=1; shift ;;
       --insecure)     INSECURE=1; shift ;;
-      -h|--help)      sed -n '2,33p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || true; return 0 ;;
+      -h|--help)      usage; return 0 ;;
       *)              die "opción desconocida: $1" ;;
     esac
   done
@@ -153,6 +133,39 @@ main() {
 
 # ----------------------------------------------------------------------------
 
+# usage va aquí y no en la cabecera porque con «curl | bash -s -- --help» no
+# hay fichero del que leerla.
+usage() {
+  cat <<'AYUDA'
+Adarve · instalador para Linux: instala o actualiza Adarve, lo prepara y lanza
+un primer escaneo.
+
+  curl -fsSL https://raw.githubusercontent.com/Ruby570bocadito/adarve/main/scripts/install.sh | sudo bash
+  curl -fsSL .../install.sh | sudo bash -s -- --version v1.0.0
+  curl -fsSL .../install.sh | sudo bash -s -- --uninstall
+
+Opciones:
+  --version <tag>        versión concreta (por defecto: la última)
+  --no-scan              no lanzar el primer escaneo
+  --force                reinstalar aunque ya esté en la última versión; con
+                         --uninstall, seguir aunque haya un cambio del acceso
+                         remoto sin confirmar
+  --local <archivo>      instalar desde un .tar.gz local (sin conexión; necesita
+                         checksums.txt en la misma carpeta)
+  --insecure             instalar aunque la release no esté firmada (las
+                         anteriores a la v1.0.0) o, con --local, si no hay
+                         checksums.txt; una firma inválida se rechaza siempre
+  --repo <owner/nombre>  repositorio de GitHub
+  --releases-url <url>   espejo interno de releases (https://…)
+  --prefix <dir>         directorio del binario (por defecto /usr/local/bin)
+  --uninstall [--purge]  desinstalar (con --purge borra también config e informes)
+  -h, --help             mostrar esta ayuda
+
+Variables equivalentes: ADARVE_VERSION, ADARVE_NO_SCAN=1, ADARVE_REPO,
+ADARVE_RELEASES_URL, ADARVE_PREFIX.
+AYUDA
+}
+
 setup_colors() {
   if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     B=$'\033[1m'; D=$'\033[2m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; C=$'\033[36m'; N=$'\033[0m'
@@ -206,15 +219,16 @@ sha256() {
   fi
 }
 
-# release_key es la clave pública que firma checksums.txt en cada release
-# (la misma que internal/selfupdate/release-signing.pub; un test lo comprueba).
-release_key() {
-  cat <<'KEY'
+# release_keys son las claves públicas que pueden firmar checksums.txt: las de
+# internal/selfupdate/release-signing.pub, una detrás de otra (un test lo
+# comprueba). Hay más de una mientras se cambia de clave.
+release_keys() {
+  cat <<'KEYS'
 -----BEGIN PUBLIC KEY-----
 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENavP7OxSrWmDs7jZimtPx56gl24S
 mPwVLAnoo+XKfzll9cxpWQ4/KsNPNw6gorkKz5WHpQBKX/qc4A5tWedLTA==
 -----END PUBLIC KEY-----
-KEY
+KEYS
 }
 
 # check_signature <checksums.txt> <checksums.txt.sig o vacío si no hay firma>
@@ -229,10 +243,17 @@ check_signature() {
     warn "sin openssl no se puede verificar la firma: solo se verifica la suma SHA-256 (--insecure)"
     return 0
   fi
-  release_key > "$TMP/release.pub"
-  openssl dgst -sha256 -verify "$TMP/release.pub" -signature "$2" "$1" >/dev/null 2>&1 \
-    || die "la firma de checksums.txt no es válida: la release no la publicó Adarve o se ha manipulado. Instalación abortada."
-  ok "Firma de la release verificada"
+  # Vale la firma de cualquiera de las claves, y openssl solo mira la primera
+  # de cada fichero: cada una va en el suyo.
+  local key
+  release_keys | awk -v f="$TMP/release.pub" '/BEGIN PUBLIC KEY/ { n++ } { print > (f n) }'
+  for key in "$TMP"/release.pub*; do
+    if openssl dgst -sha256 -verify "$key" -signature "$2" "$1" >/dev/null 2>&1; then
+      ok "Firma de la release verificada"
+      return 0
+    fi
+  done
+  die "la firma de checksums.txt no es válida: la release no la publicó Adarve o se ha manipulado. Instalación abortada."
 }
 
 check_sum() { # check_sum <archivo> <checksums.txt>
@@ -275,7 +296,7 @@ verify_local() {
 normalize_version() {
   local v="v${1#v}"
   printf '%s' "$v" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
-    || die "versión no válida: $1 (ejemplo: v0.3.2)"
+    || die "versión no válida: $1 (ejemplo: v1.0.0)"
   printf '%s' "$v"
 }
 
@@ -283,10 +304,23 @@ install_from_archive() {
   tar -xzf "$TMP/$ASSET" -C "$TMP" adarve 2>/dev/null || tar -xzf "$TMP/$ASSET" -C "$TMP"
   [ -f "$TMP/adarve" ] || die "el archivo no contiene el binario adarve"
   mkdir -p "$PREFIX"
-  # Reemplazo atómico: un escaneo en curso sigue usando el binario anterior.
   install -m 0755 "$TMP/adarve" "${BIN}.new"
+  # La firma prueba que el binario lo publicó Adarve, no cuál es: un espejo
+  # puede servir una versión antigua con la etiqueta de la nueva. Se ejecuta ya
+  # en su carpeta porque en la temporal puede estar prohibido (noexec).
+  local got
+  got="$("${BIN}.new" version --short 2>/dev/null </dev/null)" || got=""
+  if [ -z "$got" ]; then
+    rm -f "${BIN}.new"
+    die "el binario descargado no funciona en este equipo: no se instala"
+  fi
+  if [ "$VERSION" != "latest" ] && [ "${got#v}" != "${VERSION#v}" ]; then
+    rm -f "${BIN}.new"
+    die "se pidió la ${VERSION}, pero el archivo es de otra versión (${got}): no se instala"
+  fi
+  # Reemplazo atómico: un escaneo en curso sigue usando el binario anterior.
   mv -f "${BIN}.new" "$BIN"
-  ok "Instalado en ${BIN} ($("$BIN" version --short </dev/null))"
+  ok "Instalado en ${BIN} (${got})"
 }
 
 # En RHEL y derivados, sudo usa secure_path sin /usr/local/bin: se crea un
@@ -306,13 +340,16 @@ ensure_sudo_path() {
 }
 
 # Adarve se llamaba antes Bastion: retira el binario antiguo y pasa el
-# análisis programado al nombre nuevo, a la misma hora.
+# análisis programado al nombre nuevo, a la misma hora. Si estaba desactivado,
+# no se activa.
 retire_bastion() {
   local old="${PREFIX}/bastion" at=""
   if [ -f /etc/systemd/system/bastion-scan.timer ]; then
-    at="$(sed -n 's/^OnCalendar=\*-\*-\* \([0-9][0-9]:[0-9][0-9]\).*/\1/p' /etc/systemd/system/bastion-scan.timer | head -n 1)"
-    [ -n "$at" ] || at="09:00"
-  elif [ -f /etc/cron.d/bastion ]; then
+    if systemctl is-enabled --quiet bastion-scan.timer 2>/dev/null; then
+      at="$(sed -n 's/^OnCalendar=\*-\*-\* \([0-9][0-9]:[0-9][0-9]\).*/\1/p' /etc/systemd/system/bastion-scan.timer | head -n 1)"
+      [ -n "$at" ] || at="09:00"
+    fi
+  elif grep -qs '^[^#]*bastion' /etc/cron.d/bastion; then
     at="$(awk '!/^#/ && NF >= 2 && $1 ~ /^[0-9]+$/ { printf "%02d:%02d", $2, $1; exit }' /etc/cron.d/bastion)"
     [ -n "$at" ] || at="09:00"
   fi
@@ -342,6 +379,11 @@ retire_bastion() {
 }
 
 uninstall() {
+  # Un dead-man switch armado es lo único que devuelve el acceso remoto si el
+  # cambio lo ha cortado: desinstalar lo quitaría y el cambio se quedaría.
+  if [ "$FORCE" -eq 0 ] && ls /etc/systemd/system/multi-user.target.wants/adarve-deadman@*.service >/dev/null 2>&1; then
+    die "hay un cambio del acceso remoto sin confirmar. Si no se confirma, se deshará solo; para deshacerlo ya: adarve rollback. Después, vuelve a desinstalar (con --force se desinstala ya y el cambio se queda)"
+  fi
   step "Desinstalando Adarve"
   # El análisis programado (temporizador de systemd o cron).
   if [ -f /etc/systemd/system/adarve-scan.timer ]; then

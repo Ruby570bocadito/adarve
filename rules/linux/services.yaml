@@ -1,7 +1,7 @@
 # Servicios innecesarios o inseguros. Si el servicio no está instalado, cumple.
 id: LNX-SVC-001
 title: Avahi (mDNS) deshabilitado
-description: El servicio avahi-daemon no debe estar habilitado ni en ejecución en servidores.
+description: Ni el servicio avahi-daemon ni su socket deben estar habilitados o en ejecución en servidores.
 rationale: mDNS/DNS-SD anuncia servicios en la red local y amplía la superficie de ataque sin aportar nada en un servidor.
 category: Servicios
 severity: medium
@@ -15,6 +15,9 @@ check:
   all:
     - {label: arranque, probe: systemd, unit: avahi-daemon.service, field: enabled, op: not_in, expected: [enabled, enabled-runtime], on_missing: pass}
     - {label: estado, probe: systemd, unit: avahi-daemon.service, field: active, op: ne, expected: active, on_missing: pass}
+    # El socket arranca el servicio en cuanto alguien se conecta.
+    - {label: socket en el arranque, probe: systemd, unit: avahi-daemon.socket, field: enabled, op: not_in, expected: [enabled, enabled-runtime], on_missing: pass}
+    - {label: socket, probe: systemd, unit: avahi-daemon.socket, field: active, op: ne, expected: active, on_missing: pass}
 remediation:
   summary: Detener y enmascarar avahi.
   commands: |
@@ -34,7 +37,7 @@ remediation:
 ---
 id: LNX-SVC-002
 title: Servidor de impresión CUPS deshabilitado
-description: El servicio cups no debe estar habilitado en servidores que no imprimen.
+description: Ni el servicio cups ni su socket deben estar habilitados o en ejecución en servidores que no imprimen.
 rationale: CUPS ha tenido vulnerabilidades graves de ejecución remota y no es necesario en la mayoría de servidores.
 category: Servicios
 severity: medium
@@ -48,6 +51,9 @@ check:
   all:
     - {label: arranque, probe: systemd, unit: cups.service, field: enabled, op: not_in, expected: [enabled, enabled-runtime], on_missing: pass}
     - {label: estado, probe: systemd, unit: cups.service, field: active, op: ne, expected: active, on_missing: pass}
+    # El socket arranca el servicio en cuanto alguien se conecta.
+    - {label: socket en el arranque, probe: systemd, unit: cups.socket, field: enabled, op: not_in, expected: [enabled, enabled-runtime], on_missing: pass}
+    - {label: socket, probe: systemd, unit: cups.socket, field: active, op: ne, expected: active, on_missing: pass}
 remediation:
   summary: Detener y enmascarar cups (o desinstalarlo).
   commands: |
@@ -70,7 +76,7 @@ remediation:
 ---
 id: LNX-SVC-003
 title: rpcbind deshabilitado
-description: rpcbind no debe estar activo salvo que el equipo use NFSv3 u otros servicios RPC.
+description: Ni el servicio rpcbind ni su socket deben estar habilitados o en ejecución, salvo que el equipo use NFSv3 u otros servicios RPC.
 rationale: rpcbind expone información de servicios RPC y se ha usado para amplificación DDoS.
 category: Servicios
 severity: medium
@@ -83,6 +89,9 @@ check:
   all:
     - {label: arranque, probe: systemd, unit: rpcbind.service, field: enabled, op: not_in, expected: [enabled, enabled-runtime], on_missing: pass}
     - {label: estado, probe: systemd, unit: rpcbind.service, field: active, op: ne, expected: active, on_missing: pass}
+    # El socket arranca el servicio en cuanto alguien se conecta.
+    - {label: socket en el arranque, probe: systemd, unit: rpcbind.socket, field: enabled, op: not_in, expected: [enabled, enabled-runtime], on_missing: pass}
+    - {label: socket, probe: systemd, unit: rpcbind.socket, field: active, op: ne, expected: active, on_missing: pass}
 remediation:
   summary: Detener y enmascarar rpcbind.
   commands: |
@@ -155,6 +164,7 @@ profiles: [linux-server-l1]
 references:
   nist: [AU-8]
 check:
+  when: ["!container"] # su reloj es el de la máquina que lo ejecuta
   any:
     - {label: chrony, probe: systemd, unit: chrony.service, field: active, op: eq, expected: active}
     - {label: chronyd, probe: systemd, unit: chronyd.service, field: active, op: eq, expected: active}

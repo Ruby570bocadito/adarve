@@ -190,14 +190,14 @@ references:
   nist: [CM-7]
   mitre_techniques: [T1557]
 check:
-  probe: registry
-  path: HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters
-  name: EnableMDNS
-  op: eq
-  expected: 0
-  default: 1
+  any:
+    - {label: directiva, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient, name: EnableMDNS, op: eq, expected: 0}
+    - all:
+        - {label: sin directiva, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient, name: EnableMDNS, op: absent}
+        - {label: local, probe: registry, path: HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters, name: EnableMDNS, op: eq, expected: 0, default: 1}
 remediation:
-  summary: Fijar EnableMDNS = 0.
+  summary: Fijar EnableMDNS = 0. Si lo fija una directiva, prevalece y hay que cambiarlo en ella.
+  gpo: Computer Configuration > Administrative Templates > Network > DNS Client > Configure multicast DNS (mDNS) protocol
   commands: reg add "HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters" /v EnableMDNS /t REG_DWORD /d 0 /f
   breaking_risk: low
   actions:

@@ -66,8 +66,9 @@ type References struct {
 	URLs             []string `yaml:"urls,omitempty" json:"urls,omitempty"`
 }
 
-// Remediation describe cómo corregir el control. En la fase 2 se añadirá la
-// acción automatizada (action); por ahora es guía para el operador.
+// Remediation describe cómo corregir el control: la guía para el operador
+// (resumen, ruta de GPO, comandos) y, si las hay, las acciones que aplica
+// adarve harden (Actions).
 type Remediation struct {
 	Summary        string `yaml:"summary" json:"summary"`
 	GPO            string `yaml:"gpo,omitempty" json:"gpo,omitempty"`
@@ -83,21 +84,31 @@ type Remediation struct {
 }
 
 // Action es un cambio tipado: un tipo (registry.set, sysctl.set...) y sus
-// parámetros. Ver docs/05-remediacion-segura.md.
+// parámetros. Ver docs/remediacion.md.
 type Action struct {
-	Type   string
+	Type string
+	// When son las etiquetas que el equipo debe cumplir para que la acción se
+	// planifique (ver Unmet). Vacío: en todos.
+	When   []string
 	Params map[string]any
 }
 
-// UnmarshalYAML separa "type" del resto de parámetros.
+// UnmarshalYAML separa "type" y "when" del resto de parámetros.
 func (a *Action) UnmarshalYAML(n *yaml.Node) error {
 	var raw map[string]any
 	if err := n.Decode(&raw); err != nil {
 		return err
 	}
+	var cond struct {
+		When []string `yaml:"when"`
+	}
+	if err := n.Decode(&cond); err != nil {
+		return fmt.Errorf("when: %w", err)
+	}
 	t, _ := raw["type"].(string)
 	delete(raw, "type")
-	a.Type, a.Params = t, raw
+	delete(raw, "when")
+	a.Type, a.When, a.Params = t, cond.When, raw
 	return nil
 }
 
@@ -106,6 +117,9 @@ func (a Action) MarshalJSON() ([]byte, error) {
 	m := map[string]any{"type": a.Type}
 	for k, v := range a.Params {
 		m[k] = v
+	}
+	if len(a.When) > 0 {
+		m["when"] = a.When
 	}
 	return json.Marshal(m)
 }
@@ -118,6 +132,13 @@ func (a *Action) UnmarshalJSON(b []byte) error {
 	}
 	a.Type, _ = m["type"].(string)
 	delete(m, "type")
+	a.When = nil
+	if l, ok := m["when"].([]any); ok {
+		for _, t := range l {
+			a.When = append(a.When, fmt.Sprint(t))
+		}
+	}
+	delete(m, "when")
 	a.Params = m
 	return nil
 }
@@ -155,9 +176,12 @@ type Rule struct {
 // Check es una comprobación hoja (probe + operador) o compuesta (all / any).
 // Los parámetros propios de cada probe (path, key, name...) van en Params.
 type Check struct {
-	All        []Check
-	Any        []Check
-	Label      string
+	All   []Check
+	Any   []Check
+	Label string
+	// When son las etiquetas que el equipo debe cumplir para que esta
+	// comprobación cuente (ver Unmet). Vacío: en todos.
+	When       []string
 	Probe      string
 	Field      string
 	Op         string
@@ -186,6 +210,8 @@ func (c *Check) UnmarshalYAML(n *yaml.Node) error {
 			err = v.Decode(&c.Any)
 		case "label":
 			err = v.Decode(&c.Label)
+		case "when":
+			err = v.Decode(&c.When)
 		case "probe":
 			err = v.Decode(&c.Probe)
 		case "field":
@@ -216,7 +242,7 @@ func (c *Check) UnmarshalYAML(n *yaml.Node) error {
 // IsComposite indica si la comprobación agrupa otras.
 func (c *Check) IsComposite() bool { return len(c.All) > 0 || len(c.Any) > 0 }
 
-// Ops soportados por el motor. Ver docs/04-motor-de-reglas.md.
+// Ops soportados por el motor. Ver docs/reglas.md.
 var Ops = map[string]bool{
 	"eq": true, "ne": true, "gt": true, "gte": true, "lt": true, "lte": true,
 	"between": true, "in": true, "not_in": true,
@@ -228,13 +254,17 @@ var Ops = map[string]bool{
 	"manual": true,
 }
 
-// Platforms reconocidas en el campo platforms de las reglas.
+// Platforms son las etiquetas de equipo que admiten platforms, requires y
+// when. windows-build-N es "esa compilación de Windows o una posterior": solo
+// están las que distingue alguna regla.
 var Platforms = map[string]bool{
 	"windows": true, "windows-client": true, "windows-server": true,
 	"windows-member": true, "windows-dc": true, "windows-joined": true,
+	"windows-build-17763": true, "windows-build-18362": true,
+	"windows-build-22621": true, "windows-build-26100": true, "windows-credential-guard": true,
 	"linux": true, "linux-debian": true, "linux-ubuntu": true,
 	"linux-rhel": true, "linux-fedora": true, "linux-suse": true,
-	"sudo-classic": true, "sudo-rs": true,
+	"sudo-classic": true, "sudo-rs": true, "container": true,
 }
 
 var validBreakingRisk = map[string]bool{"none": true, "low": true, "medium": true, "high": true}
@@ -297,6 +327,9 @@ func (r *Rule) Validate(knownProbes map[string]bool, profiles map[string]*Profil
 			add("remediation.actions[%d]: falta type", i)
 			continue
 		}
+		for _, t := range unknownTags(a.When) {
+			add("remediation.actions[%d] (%s): when %q desconocido", i, a.Type, t)
+		}
 		if ActionOS != nil {
 			if os := ActionOS(a.Type); os != "" {
 				for _, p := range r.Platforms {
@@ -347,6 +380,10 @@ var ProbeParams = map[string][]string{
 	"systemd":      {"unit"},
 	"mount":        {"path"},
 	"package":      {"name"},
+	"sudoers":      {},
+	"accounts":     {},
+	"apt_config":   {"key"},
+	"firewall":     {},
 	"registry":     {"path", "name"},
 	"secpol":       {"section", "key"},
 	"auditpol":     {"guid"},
@@ -372,6 +409,9 @@ func validateCheck(c *Check, knownProbes map[string]bool, path string) []error {
 		add("debe tener exactamente uno de: probe, all, any")
 		return errs
 	}
+	for _, t := range unknownTags(c.When) {
+		add("when %q desconocido", t)
+	}
 	for i := range c.All {
 		errs = append(errs, validateCheck(&c.All[i], knownProbes, fmt.Sprintf("%s.all[%d]", path, i))...)
 	}
@@ -381,7 +421,7 @@ func validateCheck(c *Check, knownProbes map[string]bool, path string) []error {
 	if c.Probe == "" {
 		// Una comprobación compuesta solo agrupa: lo demás se ignoraría.
 		if c.Op != "" || c.Expected != nil || c.HasDefault || c.OnMissing != "" || c.Each != "" || c.Field != "" || len(c.Params) > 0 {
-			add("una comprobación all/any solo admite label y sus hijos (op, expected, field, default, on_missing, each y los parámetros van en cada hijo)")
+			add("una comprobación all/any solo admite label, when y sus hijos (op, expected, field, default, on_missing, each y los parámetros van en cada hijo)")
 		}
 		return errs
 	}
@@ -391,7 +431,11 @@ func validateCheck(c *Check, knownProbes map[string]bool, path string) []error {
 	if allowed, ok := ProbeParams[c.Probe]; ok {
 		for _, k := range sortedKeys(c.Params) {
 			if !contains(allowed, k) {
-				add("parámetro %q desconocido para el probe %s (admite: %s)", k, c.Probe, strings.Join(allowed, ", "))
+				admits := "no admite ninguno"
+				if len(allowed) > 0 {
+					admits = "admite: " + strings.Join(allowed, ", ")
+				}
+				add("parámetro %q desconocido para el probe %s (%s)", k, c.Probe, admits)
 			}
 		}
 	}
@@ -477,29 +521,83 @@ func validID(id string) bool {
 	return true
 }
 
-// RequirementMessages explica por qué una regla con requires no aplica.
-var RequirementMessages = map[string]string{
-	"windows-joined": "solo aplica a equipos unidos a un dominio de Active Directory o a Entra ID",
-	"sudo-classic":   "solo aplica al sudo clásico (con sudo-rs, la opción no existe o la cubre otro control)",
-	"sudo-rs":        "solo aplica a sudo-rs (con el sudo clásico lo cubre otro control)",
+// RequirementMessages explica por qué algo que pide una etiqueta (requires,
+// when) no aplica a un equipo que no la tiene.
+var RequirementMessages = map[string]string{ // #nosec G101 -- «Credential Guard» es una función de Windows, no una credencial
+	"windows-joined":           "solo aplica a equipos unidos a un dominio de Active Directory o a Entra ID",
+	"windows-build-17763":      "solo aplica a Windows 10 1809, Windows Server 2019 o posteriores",
+	"windows-build-18362":      "solo aplica a Windows 10 1903, Windows Server 2022 o posteriores",
+	"windows-build-22621":      "solo aplica a Windows 11 22H2, Windows Server 2025 o posteriores",
+	"windows-build-26100":      "solo aplica a Windows 11 24H2, Windows Server 2025 o posteriores",
+	"windows-credential-guard": "solo aplica a las ediciones de Windows con licencia para Credential Guard (Enterprise, Education y Server)",
+	"sudo-classic":             "solo aplica al sudo clásico (con sudo-rs, la opción no existe o la cubre otro control)",
+	"sudo-rs":                  "solo aplica a sudo-rs (con el sudo clásico lo cubre otro control)",
+	"container":                "solo aplica dentro de un contenedor",
 }
 
 // MissingRequirement devuelve el primer requisito de la regla que el equipo
 // no cumple, o "" si los cumple todos.
 func (r *Rule) MissingRequirement(hostTags []string) string {
-	for _, req := range r.Requires {
-		found := false
-		for _, t := range hostTags {
-			if t == req {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return req
+	return Unmet(r.Requires, hostTags)
+}
+
+// Unmet devuelve la primera etiqueta de una lista requires o when que el
+// equipo no cumple, o "" si las cumple todas. Un "!" delante la niega.
+func Unmet(tags, hostTags []string) string {
+	for _, t := range tags {
+		name, negated := strings.CutPrefix(t, "!")
+		if contains(hostTags, name) == negated {
+			return t
 		}
 	}
 	return ""
+}
+
+// UnmetReason explica la etiqueta que devuelve Unmet.
+func UnmetReason(tag string) string {
+	name, negated := strings.CutPrefix(tag, "!")
+	msg := RequirementMessages[name]
+	switch {
+	case msg == "" && negated:
+		return "no aplica a la plataforma " + name
+	case msg == "":
+		return "requiere la plataforma " + name
+	case negated:
+		// La aclaración entre paréntesis es para quien no tiene la etiqueta.
+		msg, _, _ = strings.Cut(msg, " (")
+		return strings.Replace(msg, "solo aplica", "no aplica", 1)
+	}
+	return msg
+}
+
+// unknownTags son las etiquetas de un when que no existen: escritas mal, la
+// comprobación o la acción se saltarían siempre sin decir nada.
+func unknownTags(when []string) []string {
+	var out []string
+	for _, t := range when {
+		if !Platforms[strings.TrimPrefix(t, "!")] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// BuildTags son las etiquetas windows-build-N que cumple una compilación de
+// Windows, de menor a mayor.
+func BuildTags(build int) []string {
+	const prefix = "windows-build-"
+	var ns []int
+	for t := range Platforms {
+		if n, err := strconv.Atoi(strings.TrimPrefix(t, prefix)); err == nil && n <= build {
+			ns = append(ns, n)
+		}
+	}
+	sort.Ints(ns)
+	var out []string
+	for _, n := range ns {
+		out = append(out, prefix+strconv.Itoa(n))
+	}
+	return out
 }
 
 // Profile agrupa reglas para un rol (estación de trabajo, servidor, DC...).

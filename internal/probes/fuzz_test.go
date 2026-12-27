@@ -9,11 +9,49 @@ import "testing"
 func FuzzParseSSHD(f *testing.F) {
 	f.Add("permitrootlogin no\nmaxauthtries 4\nlogingracetime 60\nciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com\n")
 	f.Add("ClientAliveInterval 1h30m\n")
+	f.Add("Include /d\nMACs -umac*\nMatch User=root,!x Address \"*\"\nPermitRootLogin yes\nMatch all\n")
 	f.Fuzz(func(t *testing.T, s string) {
 		parseSSHDTest(s)
 		k, v := splitSSHDLine(s)
 		_, _ = k, v
 		parseSSHDTime(s)
+		read := func(p string) (string, error) {
+			if p == "/c" {
+				return s, nil
+			}
+			return "Match User x\nPermitRootLogin yes\n", nil
+		}
+		blocks, _ := parseSSHDConfig("/c", read, func(string) ([]string, error) { return []string{"/d"}, nil })
+		if len(blocks) > 0 {
+			sshdLookup(blocks[0].values, blocks[1:], "permitrootlogin")
+		}
+	})
+}
+
+func FuzzParseSudoers(f *testing.F) {
+	f.Add("Defaults use_pty, !logfile\n#1000 ALL=(ALL) NOPASSWD: ALL\n@includedir /etc/sudoers.d\nana ALL = \\\n ALL # fin\n", "root:x:0:0::/root:/bin/sh")
+	f.Add("@include \"a b\"\n%domain\\ admins ALL=ALL\nDefaults:ana logfile=\"x,y\"\\", "sudo:x:27:ana")
+	f.Fuzz(func(t *testing.T, text, db string) {
+		lines, err := parseSudoers("/etc/sudoers", func(p string) (string, error) {
+			if p == "/etc/sudoers" {
+				return text, nil
+			}
+			return "Defaults use_pty", nil
+		}, func(string) ([]string, error) { return []string{"00-adarve", "copia.bak"}, nil })
+		if err != nil {
+			return
+		}
+		for _, l := range lines {
+			if l.text == "" || l.where == "" {
+				t.Errorf("línea vacía: %+v", l)
+			}
+		}
+		facts := sudoersFacts(lines, false)
+		if n := len(facts["grants"].([]string)); n > len(lines) {
+			t.Errorf("%d reglas en %d líneas", n, len(lines))
+		}
+		adminGroups(db, lines)
+		loginAccounts(db)
 	})
 }
 

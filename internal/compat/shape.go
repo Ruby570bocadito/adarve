@@ -1,5 +1,5 @@
 // Package compat vigila que los formatos estables de Adarve no cambien sin
-// querer (ver docs/16-formatos-y-compatibilidad.md).
+// querer (ver docs/formatos.md).
 //
 // Shape describe la forma de un tipo tal como se serializa: un campo por
 // línea con su ruta, su tipo y si es opcional. Los tests comparan esa forma

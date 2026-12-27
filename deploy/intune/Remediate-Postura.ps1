@@ -2,7 +2,7 @@
 # (cambios de riesgo de rotura nulo o bajo). No toca los que pueden cortar
 # el acceso remoto ni las claves que gestiona una GPO. Cada ejecución queda
 # en «adarve history» y se deshace con «adarve rollback <ID>».
-# Pruébalo antes en un grupo piloto. Ver docs/17-guia-de-operacion.md.
+# Pruébalo antes en un grupo piloto. Ver docs/operacion.md.
 $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
 $exe = Join-Path $pf 'Adarve\adarve.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
@@ -15,4 +15,7 @@ $code = $LASTEXITCODE
 # Intune guarda hasta 2048 caracteres: el resumen está en las últimas líneas.
 $lines = @($out | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() })
 Write-Output (($lines | Select-Object -Last 8) -join ' | ')
+# 4: aplicado solo en parte (algún control no se pudo aplicar). No es un error
+# para Intune: después repite la detección, que mide si el equipo llega.
+if ($code -eq 4) { exit 0 }
 exit $code

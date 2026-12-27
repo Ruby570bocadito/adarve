@@ -22,5 +22,5 @@ La comprobación tiene que funcionar en tres sitios sin instalar nada: el binari
 ## Consecuencias
 - ✅ Un espejo o una descarga manipulados no pueden hacer instalar otro binario: necesitarían la clave privada.
 - ✅ Sin dependencias nuevas en el binario ni en los instaladores.
-- ⚠️ Hay una clave que custodiar: vive solo en el secreto de GitHub y en una copia fuera de línea. Si se filtra, se rota (ver [11 · Desarrollo](../11-desarrollo.md#la-clave-de-firma)); los binarios ya instalados aceptan la nueva cuando se haya publicado una versión que la incluya.
+- ⚠️ Hay una clave que custodiar: vive solo en el secreto de GitHub y en una copia fuera de línea. Si se filtra, se rota (ver [Desarrollo](../desarrollo.md#la-clave-de-firma)); los binarios ya instalados aceptan la nueva cuando se haya publicado una versión que la incluya.
 - ⚠️ Los espejos internos tienen que copiar también `checksums.txt.sig`.

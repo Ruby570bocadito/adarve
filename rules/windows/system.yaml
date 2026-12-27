@@ -153,9 +153,26 @@ check:
   op: eq
   expected: "On"
 remediation:
-  summary: Activar BitLocker con TPM (y PIN en equipos de alto riesgo) y custodiar la clave de recuperación en AD o Entra ID.
-  commands: Enable-BitLocker -MountPoint $env:SystemDrive -TpmProtector -EncryptionMethod XtsAes256
-  breaking_risk: low
+  summary: Guardar una contraseña de recuperación fuera del equipo y activar BitLocker con TPM (y PIN en equipos de alto riesgo). En Windows Home, Configuración > Privacidad y seguridad > Cifrado del dispositivo, con una cuenta Microsoft, que es donde queda la clave.
+  commands: |
+    # Windows Pro, Enterprise y Education, esté la unidad sin cifrar o cifrada sin protección
+    $c = $env:SystemDrive
+    # 1. Crea la contraseña de recuperación. Guárdala fuera de este equipo.
+    Add-BitLockerKeyProtector -MountPoint $c -RecoveryPasswordProtector
+    (Get-BitLockerVolume -MountPoint $c).KeyProtector | Where-Object KeyProtectorType -eq 'RecoveryPassword' | Format-List KeyProtectorId, RecoveryPassword
+    # 2. En una empresa, súbela además a Active Directory o a Entra ID, con el KeyProtectorId de arriba
+    #    Backup-BitLockerKeyProtector -MountPoint $c -KeyProtectorId '{...}'
+    #    BackupToAAD-BitLockerKeyProtector -MountPoint $c -KeyProtectorId '{...}'
+    # 3. Activa la protección. Si hay que cifrar, empieza al reiniciar, después de probar el TPM.
+    if ((Get-BitLockerVolume -MountPoint $c).VolumeStatus -eq 'FullyDecrypted') {
+      Enable-BitLocker -MountPoint $c -TpmProtector -EncryptionMethod XtsAes256
+    } else {
+      Add-BitLockerKeyProtector -MountPoint $c -TpmProtector
+      Resume-BitLocker -MountPoint $c
+    }
+  breaking_risk: medium
+  reboot_required: true
+impact: Tras cambiar la placa base, el firmware o el arranque seguro, Windows pide al arrancar la contraseña de recuperación de 48 cifras; sin ella, todo lo que hay en el disco se pierde. Un Windows 11 que solo tiene cuentas locales suele estar ya cifrado, pero con la clave sin proteger. Si Windows Home no ofrece el cifrado del dispositivo, msinfo32 dice qué requisito falta.
 ---
 id: WIN-ENC-002
 title: TLS 1.0 y 1.1 deshabilitados en el servidor
@@ -298,6 +315,7 @@ remediation:
   gpo: Computer Configuration > Windows Settings > Security Settings > Local Policies > Security Options > Interactive logon - Machine inactivity limit
   commands: reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v InactivityTimeoutSecs /t REG_DWORD /d 900 /f
   breaking_risk: low
+  reboot_required: true
   actions:
     - type: registry.set
       path: 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'

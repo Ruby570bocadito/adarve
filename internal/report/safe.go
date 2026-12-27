@@ -2,8 +2,10 @@ package report
 
 import (
 	"io"
+	"os"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -14,22 +16,34 @@ import (
 // cual en la terminal de root podrían ocultar líneas, reescribir el texto o
 // escribir en el portapapeles (OSC 52).
 
-// ownSGR son los únicos códigos de escape que emite Style.
-var ownSGR = regexp.MustCompile(`^\x1b\[(?:0|1|2|31|32|33|34|35|36|1;31)m`)
+// ownSGR son los únicos códigos de escape que emite Style. sgr los encuentra
+// en un texto que ya ha pasado por sanitize.
+var (
+	ownSGR = regexp.MustCompile(`^\x1b\[(?:0|1|2|31|32|33|34|35|36|1;31)m`)
+	sgr    = regexp.MustCompile(`\x1b\[[0-9;]+m`)
+)
+
+// reorders dice si r da la vuelta al texto que le sigue o parte la línea sin que
+// se note: «factura\u202efdp.exe» se vería como «facturaexe.pdf».
+func reorders(r rune) bool {
+	return r >= '\u2028' && r <= '\u202e' || r >= '\u2066' && r <= '\u2069'
+}
+
+// readable cambia por «?» lo que da la vuelta al texto.
+func readable(r rune) rune {
+	if reorders(r) {
+		return '?'
+	}
+	return r
+}
 
 // sanitize quita los caracteres de control (C0, DEL y C1) salvo el salto de
-// línea y el tabulador. Si keepSGR es true conserva los códigos de color de
+// línea y el tabulador, y cambia por «?» los bytes que no son texto y lo que le
+// da la vuelta. Si keepSGR es true conserva los códigos de color de
 // Style; cualquier otra secuencia de escape pierde su ESC y queda como texto
 // inofensivo.
 func sanitize(s string, keepSGR bool) string {
-	clean := true
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 || c == 0x7f || c == 0xc2 {
-			clean = false
-			break
-		}
-	}
-	if clean {
+	if utf8.ValidString(s) && !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) || reorders(r) }) {
 		return s
 	}
 	var b strings.Builder
@@ -46,9 +60,9 @@ func sanitize(s string, keepSGR bool) string {
 		switch {
 		case r == '\n' || r == '\t':
 			b.WriteRune(r)
-		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+		case unicode.IsControl(r):
 			// fuera
-		case r == utf8.RuneError && size == 1:
+		case r == utf8.RuneError && size == 1, reorders(r):
 			b.WriteByte('?')
 		default:
 			b.WriteString(s[i : i+size])
@@ -66,18 +80,29 @@ func Clean(s string) string {
 }
 
 // SafeWriter filtra lo que se escribe en w: conserva los colores de Style y
-// quita cualquier otro carácter de control o secuencia de escape.
+// quita cualquier otro carácter de control o secuencia de escape. Si w es una
+// terminal, parte además las líneas que no caben (ver layout).
 func SafeWriter(w io.Writer) io.Writer {
 	if _, ok := w.(safeWriter); ok {
 		return w
 	}
-	return safeWriter{w}
+	width := 0
+	if f, ok := w.(*os.File); ok {
+		width = termWidth(f)
+	}
+	return safeWriter{w, width}
 }
 
-type safeWriter struct{ w io.Writer }
+// SafeWidth es SafeWriter para una terminal de width columnas; 0, sin límite.
+func SafeWidth(w io.Writer, width int) io.Writer { return safeWriter{w, width} }
+
+type safeWriter struct {
+	w     io.Writer
+	width int
+}
 
 func (s safeWriter) Write(p []byte) (int, error) {
-	if _, err := io.WriteString(s.w, sanitize(string(p), true)); err != nil {
+	if _, err := io.WriteString(s.w, layout(string(p), s.width)); err != nil {
 		return 0, err
 	}
 	return len(p), nil

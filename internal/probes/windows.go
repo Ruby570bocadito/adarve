@@ -227,15 +227,34 @@ func QueryPSEnv(ctx context.Context, name string, env ...string) (map[string]any
 	if err != nil {
 		return nil, err
 	}
+	return psResult(name, data)
+}
+
+// psResult separa los datos de una consulta de lo que cuenta sobre por qué
+// no los da: el control no aplica (__na), Defender está parado (__stopped)
+// u otro error (__err).
+func psResult(name string, data map[string]any) (map[string]any, error) {
 	if code, ok := data["__na"].(string); ok {
-		return nil, NotApplicable("%s", psNotApplicable[code])
+		reason := psNotApplicable[code]
+		if who, ok := data["__who"].(string); ok {
+			reason += ": " + who
+		}
+		return nil, NotApplicable("%s", reason)
+	}
+	if _, ok := data["__stopped"]; ok {
+		// No es falta de privilegios ni un «no aplica»: sin elevar también
+		// tiene que contar como algo que ha fallado.
+		return nil, errors.New("el servicio de Microsoft Defender está parado o no responde: mira WIN-DEF-001")
 	}
 	if msg, ok := data["__err"].(string); ok {
 		msg = strings.Join(strings.Fields(msg), " ")
 		if !Privileged() {
-			return nil, NeedsPrivilege("%s: %s", q.desc, msg)
+			return nil, NeedsPrivilege("%s: %s", psQueries[name].desc, msg)
 		}
-		return nil, fmt.Errorf("%s: %s", q.desc, msg)
+		return nil, fmt.Errorf("%s: %s", psQueries[name].desc, msg)
+	}
+	if name == "defender_exclusions" {
+		data = riskyExclusions(data)
 	}
 	return data, nil
 }
@@ -357,6 +376,39 @@ func (serviceProbe) Collect(_ context.Context, p Params) (Observation, error) {
 // elevado: sin él no se ejecutan (y no se confunden con "no disponible").
 var psAdminQueries = map[string]bool{"bitlocker_os": true, "optional_features": true, "smb_shares": true, "defender_exclusions": true}
 
+// firewallProfiles lee el estado de cada perfil del firewall en el almacén
+// activo, como WIN-NET-009 y WIN-NET-010: los métodos de COM no cuentan lo
+// que impone una GPO. De COM solo sale qué perfiles están en uso ($p).
+const firewallProfiles = `$cur=[int]$p.CurrentProfileTypes; $prof=@(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { $b=@{Domain=1;Private=2;Public=4}[[string]$_.Name]; ` +
+	`@{Bit=$b;Enabled=([string]$_.Enabled -ne 'False');BlockInbound=([string]$_.DefaultInboundAction -ne 'Allow');BlockAll=([string]$_.AllowInboundRules -eq 'False');Active=(($cur -band $b) -ne 0)} }); `
+
+// defenderPS antepone a una consulta de Microsoft Defender la pregunta de si
+// es él quien protege el equipo, porque de eso depende qué significa que no
+// conteste. En modo pasivo, o apagado porque hay otro antivirus registrado
+// en Windows (en Windows Server no existe ese registro), el control no
+// aplica. Pero parado sin que nadie lo sustituya es lo primero que hace el
+// malware (T1562.001), y eso nunca puede salir como «no aplica».
+//
+// La consulta recibe en $st el estado (missing, not running o el modo) y en
+// $mp lo que dice Get-MpComputerStatus. Con el servicio parado, el cmdlet
+// falla con 0x800106ba o con un error genérico, así que manda el estado del
+// servicio; se reintenta porque actualizarse lo reinicia unos segundos.
+func defenderPS(script string) string {
+	return `try { function OtherAV { try { @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | Where-Object { $_.instanceGuid -ne '{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}' } | ForEach-Object { [string]$_.displayName }) -join ', ' } catch {} }; ` +
+		`foreach ($i in 1,2) { try { $mp=Get-MpComputerStatus; $st=[string]$mp.AMRunningMode; break } ` +
+		`catch [System.Management.Automation.CommandNotFoundException] { $st='missing'; break } ` +
+		`catch { if (($_.FullyQualifiedErrorId + $_) -notmatch '800106ba' -and (Get-Service -Name WinDefend -ErrorAction SilentlyContinue).Status -eq 'Running') { throw }; ` +
+		`$st='not running'; if ($i -eq 1 -and -not (OtherAV)) { Start-Sleep -Seconds 5 } } }; ` +
+		`if ($st -match 'passive|edr') { @{__na='defender_passive'} | ConvertTo-Json -Compress; return }; ` +
+		`if ($st -match 'missing|not running') { $av=OtherAV; if ($av) { @{__na='defender_other';__who=$av} | ConvertTo-Json -Compress; return } }; ` +
+		script + ` } catch { @{__err=$_.Exception.Message} | ConvertTo-Json -Compress }`
+}
+
+// defenderNeeded corta una consulta cuya respuesta no existe sin Defender en
+// marcha. De decirlo se encarga defender_realtime (WIN-DEF-001).
+const defenderNeeded = `if ($st -eq 'missing') { @{__na='defender_missing'} | ConvertTo-Json -Compress; return }; ` +
+	`if ($st -eq 'not running') { @{__stopped=$true} | ConvertTo-Json -Compress; return }; `
+
 var psQueries = map[string]struct{ desc, script string }{
 	"smb_server": {"Get-SmbServerConfiguration",
 		`Get-SmbServerConfiguration | Select-Object EnableSMB1Protocol,EnableSMB2Protocol,RequireSecuritySignature,EnableSecuritySignature,EncryptData,RejectUnencryptedAccess | ConvertTo-Json -Compress`},
@@ -364,25 +416,28 @@ var psQueries = map[string]struct{ desc, script string }{
 		`Get-SmbClientConfiguration | Select-Object RequireSecuritySignature,EnableSecuritySignature,EnableInsecureGuestLogons | ConvertTo-Json -Compress`},
 	"firewall": {"Get-NetFirewallProfile (ActiveStore)",
 		`$o=@{}; Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { $o[[string]$_.Name]=@{Enabled=[string]$_.Enabled;DefaultInboundAction=[string]$_.DefaultInboundAction;DefaultOutboundAction=[string]$_.DefaultOutboundAction;LogBlocked=[string]$_.LogBlocked} }; $o | ConvertTo-Json -Compress`},
-	"defender_status": {"Get-MpComputerStatus",
-		`try { Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IsTamperProtected,AntivirusSignatureAge | ConvertTo-Json -Compress } catch { @{__na='defender'} | ConvertTo-Json -Compress }`},
-	// Exclusiones de Defender que anulan la protección: unidades enteras,
-	// carpetas temporales o de descargas, extensiones ejecutables y
-	// procesos que el malware usa para ejecutarse. Sin privilegios Windows
+	// Con Defender parado o sin instalar, RealTimeProtectionEnabled es el
+	// texto que lo explica: el control falla y esa es su evidencia.
+	"defender_realtime": {"Get-MpComputerStatus", defenderPS(
+		`$rt=$mp.RealTimeProtectionEnabled; if ($st -eq 'missing') { $rt='Microsoft Defender no está instalado' } elseif ($st -eq 'not running') { $rt='el servicio de Microsoft Defender está parado' }; @{RealTimeProtectionEnabled=$rt} | ConvertTo-Json -Compress`)},
+	"defender_status": {"Get-MpComputerStatus", defenderPS(defenderNeeded +
+		`$mp | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IsTamperProtected,AntivirusSignatureAge | ConvertTo-Json -Compress`)},
+	// Las exclusiones las clasifica riskyExclusions. Sin privilegios Windows
 	// las oculta («N/A: Must be an administrator…»): solo como administrador.
-	"defender_exclusions": {"Get-MpPreference (exclusiones)",
-		`try { $p = Get-MpPreference; $all = @(@($p.ExclusionPath) + @($p.ExclusionExtension) + @($p.ExclusionProcess) | Where-Object { $_ }); ` +
-			// Con HideExclusionsFromLocalAdmins ni un administrador las ve.
-			`if ($all | Where-Object { [string]$_ -like 'N/A*' }) { @{__na='defender_hidden'} | ConvertTo-Json -Compress; return }; ` +
-			`$risky = New-Object System.Collections.ArrayList; ` +
-			`foreach ($x in @($p.ExclusionPath)) { if ($x -and ($x -match '^[A-Za-z]:\\?$' -or $x -match '^\*|^[A-Za-z]:\\\*' -or $x -match '\\(temp|tmp|downloads|descargas|users\\public|appdata\\local\\temp)(\\|$)' -or $x -match '\\appdata(\\(roaming|local|locallow))?\\?$' -or $x -match '^%(temp|tmp|userprofile|appdata|localappdata)%\\?$' -or $x -match '^[A-Za-z]:\\(users|windows|programdata)\\?$')) { [void]$risky.Add('ruta ' + $x) } }; ` +
-			`foreach ($x in @($p.ExclusionExtension)) { if ($x -and $x.TrimStart('.') -match '^(\*|exe|dll|ps1|bat|cmd|vbs|js|hta|scr|msi|lnk)$') { [void]$risky.Add('extensión ' + $x) } }; ` +
-			`foreach ($x in @($p.ExclusionProcess)) { if ($x -and [IO.Path]::GetFileName($x) -match '^(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32|msiexec|certutil|bitsadmin)\.exe$') { [void]$risky.Add('proceso ' + $x) } }; ` +
-			`@{Total=$all.Count; Risky=[string]::Join('; ', $risky)} | ConvertTo-Json -Compress } catch { @{__na='defender'} | ConvertTo-Json -Compress }`},
-	"defender_prefs": {"Get-MpPreference",
-		`try { Get-MpPreference | Select-Object MAPSReporting,PUAProtection,EnableNetworkProtection,DisableRealtimeMonitoring,SubmitSamplesConsent,DisableScriptScanning | ConvertTo-Json -Compress } catch { @{__na='defender'} | ConvertTo-Json -Compress }`},
-	"defender_asr": {"Get-MpPreference (reglas ASR)",
-		`try { $p=Get-MpPreference; $o=@{}; $ids=@($p.AttackSurfaceReductionRules_Ids); $acts=@($p.AttackSurfaceReductionRules_Actions); for($i=0;$i -lt $ids.Count;$i++){ if($ids[$i]){ $o[([string]$ids[$i]).ToLower()]=[int]$acts[$i] } }; $o | ConvertTo-Json -Compress } catch { @{__na='defender'} | ConvertTo-Json -Compress }`},
+	// Con HideExclusionsFromLocalAdmins ni un administrador las ve.
+	"defender_exclusions": {"Get-MpPreference (exclusiones)", defenderPS(defenderNeeded +
+		`$p=Get-MpPreference; $o=@{Paths=[string[]]@($p.ExclusionPath);Extensions=[string[]]@($p.ExclusionExtension);Processes=[string[]]@($p.ExclusionProcess)}; ` +
+		`if (@($o.Values | ForEach-Object { $_ }) -like 'N/A*') { $o=@{__na='defender_hidden'} }; $o | ConvertTo-Json -Compress`)},
+	// Las dos AllowNetworkProtection… son las que activan la protección de red
+	// en Windows Server.
+	"defender_prefs": {"Get-MpPreference", defenderPS(defenderNeeded +
+		`Get-MpPreference | Select-Object MAPSReporting,PUAProtection,EnableNetworkProtection,DisableRealtimeMonitoring,SubmitSamplesConsent,DisableScriptScanning,@{n='AllowNetworkProtectionOnWinServer';e={[bool]$_.AllowNetworkProtectionOnWinServer}},@{n='AllowNetworkProtectionDownLevel';e={[bool]$_.AllowNetworkProtectionDownLevel}} | ConvertTo-Json -Compress`)},
+	// RunAsPPL (la directiva manda sobre el valor local) va con las reglas ASR
+	// porque WIN-DEF-006 acepta cualquiera de las dos defensas de LSASS, y en
+	// un any un «no aplica» de Defender no puede convertirse en fallo.
+	"defender_asr": {"Get-MpPreference (reglas ASR)", defenderPS(defenderNeeded +
+		`$p=Get-MpPreference; $o=@{}; $ids=@($p.AttackSurfaceReductionRules_Ids); $acts=@($p.AttackSurfaceReductionRules_Actions); for($i=0;$i -lt $ids.Count;$i++){ if($ids[$i]){ $o[([string]$ids[$i]).ToLower()]=[int]$acts[$i] } }; ` +
+		`foreach ($k in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','HKLM:\SYSTEM\CurrentControlSet\Control\Lsa') { $v=(Get-ItemProperty -Path $k -ErrorAction SilentlyContinue).RunAsPPL; if ($null -ne $v) { $o['RunAsPPL']=[int]$v; break } }; $o | ConvertTo-Json -Compress`)},
 	"bitlocker_os": {"Get-BitLockerVolume (unidad del sistema)",
 		`try { $v=Get-BitLockerVolume -MountPoint $env:SystemDrive; @{ProtectionStatus=[string]$v.ProtectionStatus;VolumeStatus=[string]$v.VolumeStatus;EncryptionMethod=[string]$v.EncryptionMethod;KeyProtectors=@($v.KeyProtector | ForEach-Object {[string]$_.KeyProtectorType})} | ConvertTo-Json -Compress } catch { @{__na='bitlocker'} | ConvertTo-Json -Compress }`},
 	"device_guard": {"Win32_DeviceGuard",
@@ -391,14 +446,13 @@ var psQueries = map[string]struct{ desc, script string }{
 	// con el SID de cada cuenta, para no depender del idioma de los nombres.
 	"smb_shares": {"Get-SmbShare / Get-SmbShareAccess",
 		`try { $o=@(); Get-SmbShare | Where-Object { -not $_.Special } | ForEach-Object { $n=[string]$_.Name; $acc=@(Get-SmbShareAccess -Name $n -ErrorAction SilentlyContinue | ForEach-Object { $sid=''; try { $sid=(New-Object System.Security.Principal.NTAccount($_.AccountName)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}; @{Account=[string]$_.AccountName;SID=$sid;Right=[string]$_.AccessRight;Type=[string]$_.AccessControlType} }); $o+=@{Name=$n;Path=[string]$_.Path;Access=$acc} }; @{shares=$o} | ConvertTo-Json -Compress -Depth 5 } catch { @{__err=$_.Exception.Message} | ConvertTo-Json -Compress }`},
-	// Política efectiva del Firewall de Windows (COM HNetCfg.FwPolicy2, que
-	// es mucho más rápido que Get-NetFirewallRule): perfiles activos, estado
-	// y acción de entrada por defecto, y reglas de entrada habilitadas.
+	// Perfiles del Firewall de Windows y reglas de entrada habilitadas (con
+	// COM, que es mucho más rápido que Get-NetFirewallRule).
 	"firewall_policy": {"HNetCfg.FwPolicy2 (Firewall de Windows)",
-		`try { $p=New-Object -ComObject HNetCfg.FwPolicy2; $cur=[int]$p.CurrentProfileTypes; $prof=@(); foreach($b in 1,2,4){ $prof+=@{Bit=$b;Enabled=[bool]$p.FirewallEnabled($b);BlockInbound=([int]$p.DefaultInboundAction($b) -eq 0);Active=(($cur -band $b) -ne 0)} }; $rules=New-Object System.Collections.ArrayList; foreach($r in $p.Rules){ if($r.Enabled -and $r.Direction -eq 1){ $ifs=''; try { if($r.Interfaces){ $ifs=[string]::Join(',', @($r.Interfaces)) } } catch {}; $pk=''; $uo=''; try { $pk=[string]$r.LocalAppPackageId; $uo=[string]$r.LocalUserOwner } catch {}; [void]$rules.Add(@{N=[string]$r.Name;A=[int]$r.Action;P=[int]$r.Protocol;L=[string]$r.LocalPorts;RP=[string]$r.RemotePorts;App=[string]$r.ApplicationName;S=[string]$r.ServiceName;Pr=[int]$r.Profiles;LA=[string]$r.LocalAddresses;R=[string]$r.RemoteAddresses;I=$ifs;IT=[string]$r.InterfaceTypes;Pk=$pk;U=$uo}) } }; @{profiles=$prof;rules=$rules} | ConvertTo-Json -Compress -Depth 4 } catch { @{__err=$_.Exception.Message} | ConvertTo-Json -Compress }`},
+		`try { $p=New-Object -ComObject HNetCfg.FwPolicy2; ` + firewallProfiles + `$rules=New-Object System.Collections.ArrayList; foreach($r in $p.Rules){ if($r.Enabled -and $r.Direction -eq 1){ $ifs=''; try { if($r.Interfaces){ $ifs=[string]::Join(',', @($r.Interfaces)) } } catch {}; $pk=''; $uo=''; try { $pk=[string]$r.LocalAppPackageId; $uo=[string]$r.LocalUserOwner } catch {}; [void]$rules.Add(@{N=[string]$r.Name;A=[int]$r.Action;P=[int]$r.Protocol;L=[string]$r.LocalPorts;RP=[string]$r.RemotePorts;App=[string]$r.ApplicationName;S=[string]$r.ServiceName;Pr=[int]$r.Profiles;LA=[string]$r.LocalAddresses;R=[string]$r.RemoteAddresses;I=$ifs;IT=[string]$r.InterfaceTypes;Pk=$pk;U=$uo}) } }; @{profiles=$prof;rules=$rules} | ConvertTo-Json -Compress -Depth 4 } catch { @{__err=$_.Exception.Message} | ConvertTo-Json -Compress }`},
 	// Solo los perfiles: las reglas se leen del registro (adarve surface).
-	"firewall_profiles": {"HNetCfg.FwPolicy2 (perfiles del Firewall de Windows)",
-		`try { $p=New-Object -ComObject HNetCfg.FwPolicy2; $cur=[int]$p.CurrentProfileTypes; $prof=@(); foreach($b in 1,2,4){ $prof+=@{Bit=$b;Enabled=[bool]$p.FirewallEnabled($b);BlockInbound=([int]$p.DefaultInboundAction($b) -eq 0);Active=(($cur -band $b) -ne 0)} }; @{profiles=$prof} | ConvertTo-Json -Compress -Depth 4 } catch { @{__err=$_.Exception.Message} | ConvertTo-Json -Compress }`},
+	"firewall_profiles": {"Get-NetFirewallProfile (ActiveStore)",
+		`try { $p=New-Object -ComObject HNetCfg.FwPolicy2; ` + firewallProfiles + `@{profiles=$prof} | ConvertTo-Json -Compress -Depth 4 } catch { @{__err=$_.Exception.Message} | ConvertTo-Json -Compress }`},
 	// Miembros del grupo Administradores por SID (S-1-5-32-544), cada uno
 	// con Name (y Type y Source si los da Get-LocalGroupMember). Si
 	// Get-LocalGroupMember falla (SIDs huérfanos), se usa ADSI.
@@ -409,15 +463,22 @@ var psQueries = map[string]struct{ desc, script string }{
 	// Windows.
 	"file_signatures": {"Get-AuthenticodeSignature",
 		`$o=@{}; foreach ($p in ($env:ADARVE_PATHS -split [char]10)) { if (-not $p) { continue }; try { $s=Get-AuthenticodeSignature -LiteralPath $p; $o[$p]=@{status=[string]$s.Status; signer=[string]$s.SignerCertificate.Subject} } catch { $o[$p]=@{status='Error'; signer=''} } }; @{files=$o} | ConvertTo-Json -Compress -Depth 4`},
+	// Solo las funciones que usan las reglas, una a una: listarlas todas tarda
+	// más de un minuto en algunos Windows Server 2025. Una función que el
+	// sistema ya no tiene (PowerShell 2.0 en Windows 11 24H2 y Server 2025)
+	// da 0x800F080C y se queda fuera del resultado; cualquier otro error se
+	// devuelve, para no dar por ausente lo que no se pudo leer.
 	"optional_features": {"Get-WindowsOptionalFeature",
-		`$want=@('SMB1Protocol','MicrosoftWindowsPowerShellV2Root','MicrosoftWindowsPowerShellV2','TelnetClient','TFTP'); $o=@{}; try { Get-WindowsOptionalFeature -Online | Where-Object { $want -contains $_.FeatureName } | ForEach-Object { $o[[string]$_.FeatureName]=[string]$_.State } } catch { $o=@{__err=$_.Exception.Message} }; $o | ConvertTo-Json -Compress`},
+		`$o=@{}; foreach ($f in @('SMB1Protocol','MicrosoftWindowsPowerShellV2Root','MicrosoftWindowsPowerShellV2','TelnetClient','TFTP')) { try { $x=Get-WindowsOptionalFeature -Online -FeatureName $f; if ($x) { $o[$f]=[string]$x.State } } catch { if ($_.Exception.HResult -ne -2146498548) { $o=@{__err=('{0} (0x{1:X8})' -f $_.Exception.Message, $_.Exception.HResult)}; break } } }; $o | ConvertTo-Json -Compress`},
 }
 
 var psNotApplicable = map[string]string{
-	"defender":        "Microsoft Defender no está disponible o no está activo (¿antivirus de terceros?)",
-	"defender_hidden": "una directiva oculta las exclusiones de Defender incluso a los administradores (HideExclusionsFromLocalAdmins)",
-	"bitlocker":       "BitLocker no está disponible en esta edición de Windows",
-	"deviceguard":     "la información de Device Guard/VBS no está disponible",
+	"defender_passive": "Microsoft Defender está en modo pasivo: el antivirus principal de este equipo es otro",
+	"defender_other":   "Microsoft Defender está apagado porque hay otro antivirus registrado en Windows",
+	"defender_missing": "Microsoft Defender no está instalado: mira WIN-DEF-001",
+	"defender_hidden":  "una directiva oculta las exclusiones de Defender incluso a los administradores (HideExclusionsFromLocalAdmins)",
+	"bitlocker":        "BitLocker no está disponible en esta edición de Windows",
+	"deviceguard":      "la información de Device Guard/VBS no está disponible",
 }
 
 type psProbe struct{}
@@ -430,28 +491,11 @@ func (psProbe) Collect(ctx context.Context, p Params) (Observation, error) {
 		return Observation{}, err
 	}
 	name := p.String("query")
-	q, ok := psQueries[name]
-	if !ok {
-		return Observation{}, fmt.Errorf("consulta PowerShell %q no permitida", name)
-	}
-	if psAdminQueries[name] && !Privileged() {
-		return Observation{}, NeedsPrivilege("%s solo responde como administrador", q.desc)
-	}
-	data, err := cached(ctx, "ps:"+name, func() (map[string]any, error) { return runPS(ctx, q.script) })
+	data, err := cached(ctx, "ps:"+name, func() (map[string]any, error) { return QueryPS(ctx, name) })
 	if err != nil {
 		return Observation{}, err
 	}
-	if code, ok := data["__na"].(string); ok {
-		return Observation{}, NotApplicable("%s", psNotApplicable[code])
-	}
-	if msg, ok := data["__err"].(string); ok {
-		msg = strings.Join(strings.Fields(msg), " ")
-		if !Privileged() {
-			return Observation{}, NeedsPrivilege("%s: %s", q.desc, msg)
-		}
-		return Observation{}, fmt.Errorf("%s: %s", q.desc, msg)
-	}
-	return Observation{Found: true, Source: "PowerShell " + q.desc, Fields: data}, nil
+	return Observation{Found: true, Source: "PowerShell " + psQueries[name].desc, Fields: data}, nil
 }
 
 func runPS(ctx context.Context, script string, env ...string) (map[string]any, error) {

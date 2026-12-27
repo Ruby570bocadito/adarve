@@ -1,0 +1,32 @@
+# Configuración de Bastion · https://github.com/Ruby570bocadito/bastion
+# Este fichero solo debe poder modificarlo un administrador.
+
+# Perfil por defecto para "bastion scan". "auto" lo elige según la plataforma
+# (win-workstation-l1, win-server-l1, win-dc-l1, linux-server-l1...).
+profile: auto
+
+reports:
+  # Dónde se guardan los informes HTML y JSON de "bastion scan --save".
+  dir: "/var/lib/bastion/reports"
+  # Número de escaneos que se conservan (los más antiguos se borran).
+  keep: 30
+
+rules:
+  # Directorios con reglas propias (*.yaml) que se suman al paquete oficial.
+  extra_dirs:
+    - "/etc/bastion/rules.d"
+
+update:
+  # Repositorio de GitHub del que se descargan las actualizaciones.
+  # repo: Ruby570bocadito/bastion
+  # Espejo interno de releases (redes corporativas o aisladas).
+  # Debe servir <url>/latest/download/version.txt y <url>/download/<tag>/<fichero>.
+  # releases_url: https://mirror.interno/bastion/releases
+
+# Avisos del análisis programado ("bastion schedule"). Cada ejecución queda en
+# el Visor de eventos (Windows) o en syslog (Linux); además, un webhook
+# opcional. Se configura con: bastion schedule notify --set <url>
+# notify:
+#   webhook: https://ntfy.sh/<tema-secreto>
+#   format: ntfy      # ntfy, slack, discord, teams o json (se deduce de la url)
+#   when: changes     # changes (solo si algo empeora o falla) o always

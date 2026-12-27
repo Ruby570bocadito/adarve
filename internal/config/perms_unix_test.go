@@ -72,3 +72,90 @@ func TestRestrictPermissionsNoFollow(t *testing.T) {
 		t.Error("una raíz que es un enlace debe rechazarse")
 	}
 }
+
+// Como root: cuenta la carpeta, todo su contenido y adónde llevan los enlaces.
+func TestCheckRuleDirRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("necesita root")
+	}
+	// No vale t.TempDir: en /tmp escribe cualquiera.
+	base, err := os.MkdirTemp("/root", "adarve-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	dir := filepath.Join(base, "rules.d")
+	file := filepath.Join(dir, "sub", "regla.yaml")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRuleDir(dir); err != nil {
+		t.Fatalf("todo es de root: %v", err)
+	}
+	for what, path := range map[string]string{"la carpeta": dir, "un fichero": file, "la de encima": base} {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, fi.Mode().Perm()|0o002); err != nil {
+			t.Fatal(err)
+		}
+		if CheckRuleDir(dir) == nil {
+			t.Errorf("%s con escritura para todos no es fiable", what)
+		}
+		if err := os.Chmod(path, fi.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outside := filepath.Join(t.TempDir(), "ajena.yaml")
+	if err := os.WriteFile(outside, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "enlace.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if CheckRuleDir(dir) == nil {
+		t.Error("un enlace a una carpeta donde escribe cualquiera no es fiable")
+	}
+}
+
+// Como root: un manifiesto que Adarve está guardando no hace dudar de su
+// carpeta, y un enlace roto (lo podría completar otro) sí.
+func TestCheckTreeWhileSaving(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("necesita root")
+	}
+	dir := t.TempDir()
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				tmp := filepath.Join(dir, ".manifest.json.tmp")
+				_ = os.WriteFile(tmp, nil, 0o640)
+				_ = os.Rename(tmp, filepath.Join(dir, "manifest.json"))
+			}
+		}
+	}()
+	var err error
+	for i := 0; i < 5000 && err == nil; i++ {
+		err = CheckTree(dir)
+	}
+	close(stop)
+	<-done
+	if err != nil {
+		t.Errorf("mientras se guarda: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "no-existe"), filepath.Join(dir, "enlace")); err != nil {
+		t.Fatal(err)
+	}
+	if CheckTree(dir) == nil {
+		t.Error("un enlace roto no es de fiar")
+	}
+}

@@ -86,8 +86,8 @@ Check ((Get-Content -LiteralPath $Log -Raw -Encoding UTF8) -match 'Adarve v9\.9\
 Step '2. Repetirlo no cambia nada (la GPO lo ejecuta en cada arranque)'
 $r = Run $PS64 $Deploy @('-Version', 'v9.9.8', '-At', '06:30')
 Check ($r.Code -eq 0) 'termina bien'
-Check ($r.Out -match 'ya est.{1,2} instalado' -and $r.Out -notmatch 'Instalando|Actualizando') 'no reinstala'
-Check ($r.Out -match 'ya est.{1,2} programada a las 06:30') 'no vuelve a programar la ronda'
+Check ($r.Out -match 'ya está instalado' -and $r.Out -notmatch 'Instalando|Actualizando') 'no reinstala'
+Check ($r.Out -match 'ya está programada a las 06:30') 'no vuelve a programar la ronda'
 
 Step '3. Cambiar la hora de la ronda'
 $r = Run $PS64 $Deploy @('-Version', 'v9.9.8', '-At', '07:15')
@@ -95,7 +95,7 @@ Check ($r.Code -eq 0 -and (TaskAt) -eq '07:15') 'ronda diaria a las 07:15'
 
 Step '4. Lo que se debe rechazar'
 $r = Run $PS64 $Deploy @('-Version', 'v9.9.9')
-Check ($r.Code -eq 1 -and $r.Out -match 'es de otra versi') 'un .zip de otra versión que la pedida'
+Check ($r.Code -eq 1 -and $r.Out -match 'es de otra versión') 'un .zip de otra versión que la pedida'
 ExpectVersion '9.9.8'
 Check ((Run $PS64 $Deploy @('-Version', 'latest')).Code -eq 1) 'sin versión concreta'
 Check ((Run $PS64 $Deploy @('-Version', 'v9.9.8', '-At', '25:00')).Code -eq 1) 'hora inválida'

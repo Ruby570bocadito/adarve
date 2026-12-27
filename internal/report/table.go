@@ -41,7 +41,8 @@ func (t *Table) Row(cells ...any) {
 // Len es el número de filas.
 func (t *Table) Len() int { return len(t.rows) }
 
-// Write escribe la tabla con dos espacios entre columnas.
+// Write escribe la tabla con dos espacios entre columnas. En una terminal
+// estrecha, los textos largos siguen en su columna, en la línea de abajo.
 func (t *Table) Write(w io.Writer) {
 	var widths []int
 	for _, r := range t.rows {
@@ -54,20 +55,59 @@ func (t *Table) Write(w io.Writer) {
 			}
 		}
 	}
+	out := SafeWriter(w).(safeWriter)
+	if out.width > 0 {
+		fit(widths, max(out.width, minWidth)-len(t.Indent))
+	}
 	var b strings.Builder
 	for _, r := range t.rows {
-		b.WriteString(t.Indent)
+		cells := make([][]string, len(r))
+		height := 1
 		for i, c := range r {
-			text := c.Text
-			if c.Style != nil && text != "" {
-				text = c.Style(text)
+			cells[i] = []string{c.Text}
+			if utf8.RuneCountInString(c.Text) > widths[i] {
+				cells[i] = wrapCell(c.Text, widths[i])
 			}
-			b.WriteString(text)
-			if i < len(r)-1 {
-				b.WriteString(strings.Repeat(" ", widths[i]-utf8.RuneCountInString(c.Text)+2))
+			height = max(height, len(cells[i]))
+		}
+		for l := range height {
+			line, fill := t.Indent, 0
+			for i, c := range r {
+				if l < len(cells[i]) && cells[i][l] != "" {
+					text := cells[i][l]
+					line += strings.Repeat(" ", fill)
+					fill = widths[i] - utf8.RuneCountInString(text) + 2
+					if c.Style != nil {
+						text = c.Style(text)
+					}
+					line += text
+				} else {
+					fill += widths[i] + 2
+				}
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	_, _ = io.WriteString(out, b.String())
+}
+
+// fit estrecha las columnas más anchas hasta que la tabla cabe en room. Ninguna
+// baja de 12: más estrecha no se lee.
+func fit(widths []int, room int) {
+	total := 2 * (len(widths) - 1)
+	for _, n := range widths {
+		total += n
+	}
+	for ; total > room; total-- {
+		widest := 0
+		for i, n := range widths {
+			if n > widths[widest] {
+				widest = i
 			}
 		}
-		b.WriteString("\n")
+		if widths[widest] <= 12 {
+			return
+		}
+		widths[widest]--
 	}
-	_, _ = io.WriteString(SafeWriter(w), b.String())
 }

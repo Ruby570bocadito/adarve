@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -19,7 +18,6 @@ import (
 	"github.com/Ruby570bocadito/adarve/internal/remediate"
 	"github.com/Ruby570bocadito/adarve/internal/report"
 	"github.com/Ruby570bocadito/adarve/internal/surface"
-	"github.com/Ruby570bocadito/adarve/internal/version"
 	"github.com/Ruby570bocadito/adarve/pkg/rule"
 )
 
@@ -32,40 +30,38 @@ func newSurfaceFixCmd() *cobra.Command {
 	var f surfaceFixFlags
 	cmd := &cobra.Command{
 		Use:   "fix [ID...]",
-		Short: "Limitar a la red local las reglas del firewall que abren puertos a cualquiera",
-		Long: `Corrige los hallazgos de "adarve surface" que abren puertos a cualquier
-dirección: limita a la red local (LocalSubnet) las reglas del Firewall de
-Windows que los abren. Sin --apply es una SIMULACIÓN: muestra el plan.
+		Short: "Limitar a la red local lo abierto a cualquiera (solo Windows)",
+		Long: `Limita a la red local las reglas del Firewall de Windows que abren un puerto a
+cualquiera. Sin --apply solo enseña el plan. Hasta para eso hacen falta
+privilegios: sin ellos no se pueden leer las reglas.
 
-Con --apply se hace como en "harden": instantánea del estado previo, cambio,
-verificación y, si algo falla, vuelta atrás; el cambio queda en "adarve
-history" y se deshace con "adarve rollback". RDP, SSH, WinRM, VNC y
-Sunshine solo se incluyen con --include-remote y con dead-man switch: si no
-confirmas que sigues pudiendo entrar, se revierte solo.
+Funciona como "adarve harden": guarda cómo estaba cada regla, la cambia,
+comprueba que ha quedado limitada y, si no, la deja como estaba. Se deshace
+con "adarve rollback".
 
-Por ahora, solo en Windows y para las reglas del almacén local. Lo que llega
-por otras reglas ya limitadas (una VPN como Tailscale, por ejemplo) sigue
-llegando.`,
-		Example: `  adarve surface fix                             # ver el plan (no cambia nada)
-  adarve surface fix --apply                     # aplicarlo, con confirmación
-  adarve surface fix SURF-APPS-OPEN --apply      # solo los programas
-  adarve surface fix SURF-PORT-3389 --apply --include-remote   # RDP
-  adarve rollback                                # deshacerlo`,
+Los puertos por los que quizá estás entrando (RDP, SSH, WinRM, VNC, Sunshine)
+se omiten salvo con --include-remote. Entonces llevan un dead-man switch: si no
+confirmas que sigues pudiendo entrar, se deshace solo.
+
+Solo cambia reglas locales: las de una directiva de grupo se corrigen allí. Y
+lo que ya entra por otra regla limitada, como una VPN, sigue entrando.
+
+Al aplicar, los códigos de salida son los de "adarve harden".`,
+		Example: `  adarve surface fix                         # el plan, regla por regla
+  adarve surface fix --apply                 # aplicarlo
+  adarve surface fix SURF-APPS-OPEN --apply  # solo ese hallazgo
+  adarve rollback                            # deshacerlo`,
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error { return runSurfaceFix(f, args) },
 	}
 	fl := cmd.Flags()
-	fl.BoolVar(&f.apply, "apply", false, "aplicar los cambios (sin esto es una simulación)")
-	fl.BoolVarP(&f.yes, "yes", "y", false, "no pedir confirmación")
-	fl.BoolVar(&f.includeRemote, "include-remote", false, "incluir RDP, SSH, WinRM, VNC y Sunshine (con dead-man switch)")
-	fl.BoolVar(&f.noDeadman, "no-deadman", false, "sin dead-man switch (solo máquinas desechables o laboratorios)")
-	fl.DurationVar(&f.confirmTimeout, "confirm-timeout", 2*time.Minute, "plazo para confirmar el acceso remoto")
+	fl.BoolVar(&f.apply, "apply", false, "aplicar el plan; sin esto no se cambia nada")
+	fl.BoolVar(&f.includeRemote, "include-remote", false, "incluir RDP, SSH, WinRM, VNC y Sunshine")
+	fl.DurationVar(&f.confirmTimeout, "confirm-timeout", defaultConfirm, confirmUsage)
+	fl.BoolVar(&f.noDeadman, "no-deadman", false, noDeadmanUsage)
+	fl.BoolVarP(&f.yes, "yes", "y", false, "no preguntar (no vale con --include-remote)")
 	return cmd
 }
-
-// remoteAccessPorts son los hallazgos cuyo arreglo puede cortar el acceso
-// remoto con el que se administra el equipo.
-var remoteAccessPorts = map[string]bool{"SURF-PORT-22": true, "SURF-PORT-3389": true, "SURF-PORT-5985": true,
-	"SURF-PORT-5986": true, "SURF-PORT-5900": true, "SURF-SUNSHINE": true}
 
 // surfaceFixRules convierte los hallazgos con reglas conocidas en reglas
 // con acciones tipadas, una por regla del firewall. ids limita a esos
@@ -92,7 +88,7 @@ func surfaceFixRules(rep *surface.Report, ids []string) (rules []*rule.Rule, unk
 		}
 		r := &rule.Rule{ID: f.ID, Title: f.Title, Severity: f.Severity, Category: "surface",
 			Remediation: rule.Remediation{Summary: "Limitar a la red local las reglas que abren el puerto a cualquiera", BreakingRisk: "medium"}}
-		if remoteAccessPorts[f.ID] {
+		if f.RemoteAccess() {
 			r.Remediation.Safety = "remote-access"
 		}
 		var shared []string
@@ -122,20 +118,23 @@ func surfaceFixRules(rep *surface.Report, ids []string) (rules []*rule.Rule, unk
 
 func runSurfaceFix(f surfaceFixFlags, ids []string) error {
 	if runtime.GOOS != "windows" {
-		return fmt.Errorf("adarve surface fix solo está disponible en Windows por ahora; en Linux, cada hallazgo de adarve surface explica cómo limitar el puerto (ufw, firewalld)")
+		return fmt.Errorf("adarve surface fix solo funciona en Windows; en Linux, cada hallazgo de adarve surface explica cómo limitar el puerto (ufw, firewalld)")
 	}
 	if !f.noDeadman {
 		if err := checkConfirmTimeout(f.confirmTimeout); err != nil {
 			return err
 		}
 	}
-	info := platform.Detect()
-	if !probes.Privileged() {
-		return fmt.Errorf("adarve surface fix lee las reglas del registro y las modifica: %s", report.AdminHint(info.Family))
+	if err := requireAdmin("leer las reglas del firewall"); err != nil {
+		return err
 	}
+	info := platform.Detect()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	rep, err := analyzeSurface(ctx)
+	if ctx.Err() != nil {
+		return stopped(ctx.Err())
+	}
 	if err != nil {
 		return err
 	}
@@ -145,31 +144,22 @@ func runSurfaceFix(f surfaceFixFlags, ids []string) error {
 	}
 	s := stdoutStyle()
 	if len(rules) == 0 {
-		fmt.Printf("\n  %s Ningún hallazgo tiene reglas del firewall que limitar", s.Green(report.Sym("✓")))
+		rest := ""
 		if len(rep.Findings) > 0 {
-			fmt.Print(": el resto se corrige con «adarve harden» o a mano, como indica cada hallazgo")
+			rest = ": el resto se corrige con «adarve harden» o a mano, como indica cada hallazgo"
 		}
-		fmt.Print(".\n\n")
+		say("\n  %s Ningún hallazgo tiene reglas del firewall que limitar%s.\n\n", s.Green(report.Sym("✓")), rest)
 		return nil
 	}
 
-	var items []*remediate.Item
-	for _, r := range rules {
-		if len(r.Remediation.Actions) == 0 {
-			items = append(items, &remediate.Item{Rule: r, Status: remediate.ItemNothing, Reason: r.Remediation.Summary})
-			continue
-		}
-		if r.Remediation.Safety == "remote-access" && !f.includeRemote {
-			items = append(items, &remediate.Item{Rule: r, Status: remediate.ItemRemote,
-				Reason: "puede cortar el acceso remoto: requiere --include-remote (con dead-man switch)"})
-			continue
-		}
-		items = append(items, remediate.PlanRule(ctx, r))
+	fix, err := planSurfaceFix(ctx, info.Hostname, rules, f.includeRemote)
+	if err != nil {
+		return stopped(err)
 	}
-	planned, remote := printSurfaceFixPlan(s, rep, items)
+	planned, remote := printSurfaceFixPlan(s, rep, fix.items)
 
 	if !f.apply {
-		fmt.Printf("\n  %s %s\n", s.Yellow(report.Sym("⚠")), s.Bold("Simulación: no se ha cambiado nada."))
+		say("\n  %s %s\n", s.Yellow(report.Sym("⚠")), s.Bold("Simulación: no se ha cambiado nada."))
 		if planned > 0 {
 			cmd := "adarve surface fix"
 			if len(ids) > 0 {
@@ -178,44 +168,24 @@ func runSurfaceFix(f surfaceFixFlags, ids []string) error {
 			if f.includeRemote {
 				cmd += " --include-remote"
 			}
-			fmt.Printf("    Para aplicar: %s\n", s.Bold(cmd+" --apply"))
+			say("    Para aplicar: %s\n", s.Bold(report.Together(cmd+" --apply")))
 		}
-		fmt.Println()
+		say("\n")
 		return nil
 	}
 	if planned == 0 {
-		fmt.Printf("\n  %s Nada que aplicar con estos criterios.\n\n", s.Green(report.Sym("✓")))
+		say("\n  %s Nada que aplicar con estos criterios.\n\n", s.Green(report.Sym("✓")))
 		return nil
 	}
 	if remote > 0 && f.yes && !f.noDeadman {
 		return fmt.Errorf("los cambios de acceso remoto necesitan confirmación interactiva; en máquinas desechables usa --no-deadman")
 	}
-	if !f.yes && !askYesNo(fmt.Sprintf("¿Limitar %d hallazgos a la red local en %s? Se guardará una instantánea para poder deshacerlo.", planned, info.Hostname)) {
-		return &ExitError{Code: 1, Msg: cancelled}
+	if !f.yes {
+		if err := askYesNo(ctx, fmt.Sprintf("¿Limitar %s a la red local en %s? Antes se guarda cómo está, para poder deshacerlo.", count(planned, "hallazgo", "hallazgos"), info.Hostname)); err != nil {
+			return err
+		}
 	}
-	if err := ensureDataDirs(); err != nil {
-		return err
-	}
-	store := snapshotStore()
-	unlock, err := store.Lock()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	signal.Ignore(syscall.SIGHUP)
-
-	x := &remediate.Executor{
-		Store:          store,
-		Verify:         verifyFirewallSteps(items),
-		Events:         hardenEvents(s),
-		DeadmanTimeout: f.confirmTimeout,
-	}
-	if !f.noDeadman {
-		x.ConfirmRemote = confirmRemote(s)
-		x.ArmDeadman = func(id string, t time.Duration) error { return remediate.SpawnDeadman(store.Dir, id, t) }
-	}
-	fmt.Println()
-	m, err := x.Execute(ctx, store.NewManifest(info.Hostname, "surface", version.Version, 0), items)
+	m, err := fix.applyInTerminal(ctx, s, !f.noDeadman, f.confirmTimeout)
 	if err != nil {
 		return err
 	}
@@ -223,14 +193,14 @@ func runSurfaceFix(f surfaceFixFlags, ids []string) error {
 	// análisis final falla, se muestra igualmente el resumen con la
 	// instantánea para poder deshacerlos, y solo se avisa.
 	after, err := analyzeSurface(ctx)
-	printSurfaceFixSummary(s, m, items, rep, after)
+	if ctx.Err() != nil {
+		after, err = nil, nil // interrumpido: no hay un análisis completo que mostrar
+	}
+	printSurfaceFixSummary(s, m, rep, after)
 	if err != nil {
-		fmt.Printf("  %s %s\n\n", s.Yellow("!"), s.Yellow("No se pudo repetir el análisis para mostrar la exposición final ("+err.Error()+"): compruébalo con adarve surface."))
+		say("  %s %s\n\n", s.Yellow("!"), s.Yellow("No se pudo repetir el análisis para mostrar la exposición final ("+report.Clean(err.Error())+"): compruébalo con adarve surface."))
 	}
-	if m.Status == remediate.StatusFailed {
-		return &ExitError{Code: 1}
-	}
-	return nil
+	return changeExit(ctx, m)
 }
 
 // verifyFirewallSteps comprueba, leyendo de nuevo cada regla, que quedó
@@ -257,54 +227,48 @@ func verifyFirewallSteps(items []*remediate.Item) func(ctx context.Context, r *r
 }
 
 func printSurfaceFixPlan(s report.Style, rep *surface.Report, items []*remediate.Item) (planned, remote int) {
-	fmt.Println()
-	fmt.Printf("  %s  %s · exposición %d/100 %s\n", s.Bold("PLAN · limitar a la red local"), rep.Host.Hostname, rep.Score, rep.Grade)
-	fmt.Println("  " + s.Dim(strings.Repeat("─", 72)))
+	say("\n  %s  %s · exposición %d/100 %s\n", s.Bold("PLAN · limitar a la red local"), report.Clean(rep.Host.Hostname), rep.Score, rep.Grade)
+	say("  %s\n", s.Dim(strings.Repeat("─", 72)))
+	title := func(mark string, it *remediate.Item) {
+		say("  %s %s "+report.Hang+"%s\n", mark, s.Cyan(fmt.Sprintf("%-15s", it.Rule.ID)), report.Clean(it.Rule.Title))
+	}
 	for _, it := range items {
-		switch it.Status {
-		case remediate.ItemPlanned:
-			planned++
-			if it.Remote() {
-				remote++
+		if it.Status != remediate.ItemPlanned {
+			title(s.Dim("·"), it)
+			say("    %s\n", s.Dim(report.Clean(it.Reason)))
+			continue
+		}
+		planned++
+		title(s.Green("+"), it)
+		for _, st := range it.Steps {
+			if remediate.Skipped(st.Before) {
+				say("    %s %s\n", s.Dim("·"), s.Dim(report.Clean(fmt.Sprint(st.Before["reason"]))))
+				continue
 			}
-			fmt.Printf("  %s %s %s\n", s.Green("+"), s.Cyan(fmt.Sprintf("%-15s", it.Rule.ID)), report.Clean(it.Rule.Title))
-			for _, st := range it.Steps {
-				if remediate.Skipped(st.Before) {
-					fmt.Printf("    %s %s\n", s.Dim("·"), s.Dim(report.Clean(fmt.Sprint(st.Before["reason"]))))
-					continue
-				}
-				fmt.Printf("    %s %s\n", s.Dim("→"), report.Clean(st.Desc))
-			}
-			if it.Remote() {
-				fmt.Printf("    %s %s\n", s.Yellow(report.Sym("⚠")), s.Yellow("acceso remoto: se aplica con dead-man switch"))
-			}
-		default:
-			fmt.Printf("  %s %s %s\n", s.Dim("·"), s.Cyan(fmt.Sprintf("%-15s", it.Rule.ID)), report.Clean(it.Rule.Title))
-			fmt.Printf("    %s\n", s.Dim(report.Clean(it.Reason)))
+			say("    %s %s\n", s.Dim(report.Sym("→")), report.Clean(st.Desc))
+		}
+		if it.Remote() {
+			remote++
+			say("    %s %s\n", s.Yellow(report.Sym("⚠")), s.Yellow("acceso remoto: se aplica con dead-man switch"))
 		}
 	}
 	return planned, remote
 }
 
-func printSurfaceFixSummary(s report.Style, m *remediate.Manifest, items []*remediate.Item, before, after *surface.Report) {
-	verified := 0
-	for _, it := range items {
-		if it.Status == remediate.ItemPlanned && it.Outcome == remediate.OutcomeVerified {
-			verified++
-		}
-	}
-	fmt.Println()
-	fmt.Println("  " + s.Dim(strings.Repeat("─", 72)))
+func printSurfaceFixSummary(s report.Style, m *remediate.Manifest, before, after *surface.Report) {
+	n, _ := outcomes(m)
+	limited := count(n[remediate.OutcomeVerified], "hallazgo limitado", "hallazgos limitados") + " a la red local"
+	now := "?"
 	if after != nil {
-		fmt.Printf("  %s  %d/100 %s  →  %s\n", s.Bold("EXPOSICIÓN"), before.Score, before.Grade, s.Bold(fmt.Sprintf("%d/100 %s", after.Score, after.Grade)))
-		fmt.Printf("  %s %d hallazgos limitados a la red local · %d abiertos a cualquiera (antes %d)\n", s.Green(report.Sym("✓")), verified,
-			after.Reachable-after.Limited, before.Reachable-before.Limited)
-	} else {
-		fmt.Printf("  %s  %d/100 %s  →  ?\n", s.Bold("EXPOSICIÓN"), before.Score, before.Grade)
-		fmt.Printf("  %s %d hallazgos limitados a la red local\n", s.Green(report.Sym("✓")), verified)
+		now = fmt.Sprintf("%d/100 %s", after.Score, after.Grade)
+		limited += fmt.Sprintf(" · %d abiertos a cualquiera (antes %d)", after.Reachable-after.Limited, before.Reachable-before.Limited)
 	}
-	if m.Status != remediate.StatusFailed && m.Status != remediate.StatusNothing {
-		fmt.Printf("  %s Instantánea %s · para deshacer: %s\n", s.Cyan(report.Sym("→")), s.Bold(m.ID), s.Bold("adarve rollback "+m.ID))
+	say("\n  %s\n", s.Dim(strings.Repeat("─", 72)))
+	say("  %s  %d/100 %s  →  %s\n", s.Bold("EXPOSICIÓN"), before.Score, before.Grade, s.Bold(now))
+	say("  %s %s\n", s.Green(report.Sym("✓")), limited)
+	if rest := notApplied(s, m); len(rest) > 0 {
+		say("  %s\n", strings.Join(rest, "   "))
 	}
-	fmt.Println()
+	printUndo(s, m)
+	say("\n")
 }

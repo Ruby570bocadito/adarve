@@ -11,9 +11,9 @@ La adopción depende de lo fácil que sea probar la herramienta. El patrón `cur
 - Verificación **obligatoria** del SHA-256 contra `checksums.txt` antes de extraer. Además, firma de `checksums.txt` ([ADR-0009](0009-releases-firmadas.md)).
 - Contrato de releases simple (`latest/download/version.txt`, `download/<tag>/<asset>`) compatible con GitHub y con espejos estáticos internos.
 - Nombres de archivo sin versión (`adarve_<os>_<arch>`), para que el instalador y `adarve update` no dependan de la API de GitHub (sin límites de peticiones).
-- Alternativas documentadas: revisar el script antes de ejecutarlo, instalación `--local` sin conexión y paquetes nativos (fase 3).
+- Alternativas documentadas: revisar el script antes de ejecutarlo, instalación `--local` sin conexión y, más adelante, paquetes nativos.
 
 ## Consecuencias
 - ✅ "Copiar, pegar y listo", también para actualizar.
 - ✅ Funciona en redes aisladas con un espejo o un fichero local.
-- ✅ Desde la v0.5 la confianza no descansa solo en HTTPS + GitHub: las sumas van firmadas ([ADR-0009](0009-releases-firmadas.md)).
+- ✅ Desde la v1.0.0 la confianza no descansa solo en HTTPS + GitHub: las sumas van firmadas ([ADR-0009](0009-releases-firmadas.md)).

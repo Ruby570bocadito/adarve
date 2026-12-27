@@ -6,17 +6,14 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Ruby570bocadito/adarve/internal/engine"
 	"github.com/Ruby570bocadito/adarve/internal/surface"
-	"github.com/Ruby570bocadito/adarve/internal/sysdir"
 )
 
 // JSON escribe el informe en el formato estable adarve.report/v1.
@@ -140,20 +137,6 @@ func hostFiles(dir, prefix, host, ext string) []string {
 	return out
 }
 
-// Open abre un fichero con la aplicación por defecto (navegador para HTML).
-func Open(path string) error {
-	switch runtime.GOOS {
-	case "windows":
-		return exec.Command(sysdir.System32("rundll32.exe"), "url.dll,FileProtocolHandler", path).Start()
-	case "darwin":
-		return exec.Command("open", path).Start()
-	}
-	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-		return fmt.Errorf("no hay entorno gráfico")
-	}
-	return exec.Command("xdg-open", path).Start()
-}
-
 // Meta resume un informe guardado: lo justo para listar el historial y
 // dibujar la tendencia sin cargar los resultados.
 type Meta struct {
@@ -164,6 +147,8 @@ type Meta struct {
 	ProfileName string       `json:"profile_name"`
 	Version     string       `json:"version"`
 	Score       engine.Score `json:"score"`
+	// Filtered: solo se evaluó una parte del perfil (engine.Report.Filtered).
+	Filtered bool `json:"filtered,omitempty"`
 }
 
 // savedPrefixes son los prefijos de los informes guardados. Los de Bastion,
@@ -207,7 +192,8 @@ func ListSaved(dir, host string) ([]Meta, error) {
 				ID   string `json:"id"`
 				Name string `json:"name"`
 			} `json:"profile"`
-			Score engine.Score `json:"score"`
+			Score    engine.Score `json:"score"`
+			Filtered bool         `json:"filtered"`
 		}
 		b, err := os.ReadFile(f)
 		if err != nil || json.Unmarshal(b, &partial) != nil {
@@ -218,7 +204,7 @@ func ListSaved(dir, host string) ([]Meta, error) {
 		}
 		partial.Score.BySeverity, partial.Score.ByCategory = nil, nil
 		out = append(out, Meta{ID: id, FinishedAt: partial.FinishedAt, Hostname: partial.Host.Hostname,
-			Profile: partial.Profile.ID, ProfileName: partial.Profile.Name, Version: partial.Tool.Version, Score: partial.Score})
+			Profile: partial.Profile.ID, ProfileName: partial.Profile.Name, Version: partial.Tool.Version, Score: partial.Score, Filtered: partial.Filtered})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].FinishedAt.Before(out[j].FinishedAt) })
 	return out, nil

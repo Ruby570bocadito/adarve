@@ -1,0 +1,35 @@
+{{define "head"}}<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-{{.Nonce}}'; script-src 'nonce-{{.Nonce}}'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+<meta name="generator" content="Adarve">
+<title>{{.Host}}{{if .Scored}}, {{.Score}} de 100{{end}} · {{.Kind}} · Adarve</title>
+<style nonce="{{.Nonce}}">{{.Style}}</style>
+</head>
+<body>
+<header class="bar">
+  <p class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20V7h3.6v3.4h3.2V7h4.4v3.4h3.2V7H21v13h-6.4v-3.2a2.6 2.6 0 0 0-5.2 0V20z"/></svg><b>Adarve</b> {{.Kind}}</p>
+  <div class="tools" hidden>
+    <button type="button" data-print>Imprimir</button>
+    <button type="button" data-theme-toggle>Tema oscuro</button>
+  </div>
+</header>
+<main>
+  <h1>{{.Host}}</h1>
+  <dl class="facts">{{range .Facts}}<div><dt>{{.Name}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl>
+  {{range .Notices}}<p class="notice">{{.}}</p>{{end}}
+{{end}}
+
+{{define "score"}}<p class="score" data-grade="{{.Grade}}">{{if .Scored}}<b>{{.Score}}</b> <span class="grade">{{.Grade}}</span> <span class="of">de 100</span>{{else}}<b>Sin puntuación</b>{{end}}</p>{{end}}
+
+{{define "lead"}}<p class="lead">{{with .Said}}{{.Before}}{{with .Yours}}<u>{{.}}</u>{{end}}{{.After}}{{end}}</p>{{end}}
+
+{{define "delta"}}{{if gt . 0}}<b>{{points .}} más</b>{{else if lt . 0}}<b>{{points .}} menos</b>{{else}}<b>Lo mismo</b>{{end}}{{end}}
+
+{{define "foot"}}</main>
+<script nonce="{{.Nonce}}">{{.Script}}</script>
+</body>
+</html>
+{{end}}

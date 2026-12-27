@@ -24,23 +24,18 @@ import (
 
 func newScheduleCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "schedule",
-		Short: "Programar un análisis diario (escaneo y superficie de ataque)",
-		Long: `Programa en el planificador del sistema un análisis diario: el Programador
-de tareas en Windows (como SYSTEM) y un temporizador de systemd en Linux (o
-cron, si no hay systemd).
+		Use:   "schedule [orden]",
+		Short: "Hacer una ronda cada día, con avisos",
+		Long: `Programa una ronda y un análisis de exposición cada día. Usa el Programador de
+tareas en Windows y systemd en Linux (o cron, si no hay systemd). Sin más,
+dice cómo está y cómo fueron las últimas veces.
 
-Cada día guarda un escaneo y un análisis de superficie. Así "adarve ui"
-muestra la tendencia de la postura y "adarve surface" avisa de lo que ha
-cambiado: un programa recién instalado que abre un puerto, una regla del
-firewall modificada… Cada ejecución queda anotada en schedule.log y en el
-Visor de eventos (o syslog); si algún control ha empeorado o la exposición
-ha crecido, la tarea termina con código 3 y, si se ha configurado, avisa a
-un webhook (adarve schedule notify).`,
-		Example: `  adarve schedule enable              # cada día a las 09:00
+Cada día guarda los dos, los compara con los anteriores y lo anota en el Visor
+de eventos o en syslog. Si algo ha empeorado, la tarea termina con código 3 y
+puede avisarte al móvil o a un chat (adarve schedule notify).`,
+		Example: `  adarve schedule enable             # cada día a las 09:00
   adarve schedule enable --at 13:30
-  adarve schedule                     # estado y últimas ejecuciones
-  adarve schedule notify --set https://ntfy.sh/<tema>   # avisos en el móvil
+  adarve schedule                    # cómo está y las últimas veces
   adarve schedule disable`,
 		RunE: func(cmd *cobra.Command, _ []string) error { return scheduleStatus() },
 	}
@@ -48,24 +43,30 @@ un webhook (adarve schedule notify).`,
 	var unsafePath bool
 	enable := &cobra.Command{
 		Use:   "enable",
-		Short: "Crear o actualizar la tarea diaria",
-		RunE:  func(cmd *cobra.Command, _ []string) error { return scheduleEnable(at, unsafePath) },
+		Short: "Programarla, o cambiar la hora",
+		Long: `Crea la tarea diaria, o la actualiza si ya existe. Si el equipo está apagado a
+esa hora, se hace al encenderlo (salvo con cron).
+
+La tarea se ejecuta como SYSTEM o root, así que solo se programa si nadie sin
+privilegios puede cambiar el programa. Donde lo deja el instalador es un sitio
+seguro; una carpeta de descargas, no.`,
+		RunE: func(cmd *cobra.Command, _ []string) error { return scheduleEnable(at, unsafePath) },
 	}
-	enable.Flags().StringVar(&at, "at", "09:00", "hora del análisis (HH:MM, 24 h); si el equipo está apagado, se hace al encenderlo")
-	enable.Flags().BoolVar(&unsafePath, "unsafe-path", false, "programar aunque el ejecutable esté en una carpeta que otros usuarios pueden modificar (solo laboratorios)")
+	enable.Flags().StringVar(&at, "at", "09:00", "`hora` del día, de 00:00 a 23:59")
+	enable.Flags().BoolVar(&unsafePath, "unsafe-path", false, "programarla aunque otros puedan cambiar el programa: solo en laboratorios")
 	disable := &cobra.Command{
 		Use:   "disable",
-		Short: "Quitar la tarea diaria (los informes guardados se conservan)",
+		Short: "Quitarla; los informes guardados se quedan",
 		RunE:  func(cmd *cobra.Command, _ []string) error { return scheduleDisable() },
 	}
 	status := &cobra.Command{
 		Use:   "status",
-		Short: "Mostrar la tarea y las últimas ejecuciones",
+		Short: "Ver cómo está y las últimas veces",
 		RunE:  func(cmd *cobra.Command, _ []string) error { return scheduleStatus() },
 	}
 	run := &cobra.Command{
 		Use:   "run",
-		Short: "Hacer ahora el análisis programado (es lo que ejecuta la tarea)",
+		Short: "Hacerla ahora (es lo que ejecuta la tarea)",
 		RunE:  func(cmd *cobra.Command, _ []string) error { return scheduleRun() },
 	}
 	cmd.AddCommand(enable, disable, status, run, newScheduleNotifyCmd())
@@ -83,7 +84,7 @@ func scheduleEnable(at string, unsafePath bool) error {
 	if err := schedule.ValidAt(at); err != nil {
 		return err
 	}
-	if err := requireAdmin("programar el análisis"); err != nil {
+	if err := requireAdmin("programar la ronda"); err != nil {
 		return err
 	}
 	sched, err := schedule.New()
@@ -109,25 +110,25 @@ func scheduleEnable(at string, unsafePath bool) error {
 	defer cancel()
 	st, err := sched.Enable(ctx, exe, at)
 	if err != nil {
-		return fmt.Errorf("no se pudo programar el análisis: %w", err)
+		return fmt.Errorf("no se pudo programar la ronda: %w", err)
 	}
 	s := stdoutStyle()
-	fmt.Printf("\n  %s Análisis diario programado a las %s\n", s.Green(report.Sym("✓")), s.Bold(firstNonEmpty(st.At, at)))
+	say("\n  %s Ronda programada cada día a las %s\n", s.Green(report.Sym("✓")), s.Bold(firstNonEmpty(st.At, at)))
 	printScheduleStatus(s, st)
 	cfg := loadConfig()
 	if err := notify.InstallLocal(); err != nil {
-		fmt.Printf("    %s %s\n", s.Yellow("!"), s.Yellow("No se pudo registrar el origen Adarve en el Visor de eventos: "+err.Error()))
+		say("    %s %s\n", s.Yellow("!"), s.Yellow("No se pudo registrar el origen Adarve en el Visor de eventos: "+err.Error()))
 	}
-	fmt.Printf("    %s %s\n", s.Dim(pad12("Avisos")), notifyText(cfg.Notify))
+	fact(s, "    ", 9, "Avisos", notifyText(cfg.Notify))
 	if cfg.Notify.Webhook == "" {
-		fmt.Printf("    %s %s\n", s.Dim(pad12("")), s.Dim("Para recibirlos en el móvil o en un chat: adarve schedule notify --set <url>"))
+		fact(s, "    ", 9, "", s.Dim("Para recibirlos en el móvil o en un chat: "+report.Together("adarve schedule notify --set <url>")))
 	}
-	fmt.Printf("    %s\n\n", s.Dim("Para probarlo ahora: adarve schedule run · los resultados se ven en adarve ui"))
+	say("    %s\n\n", s.Dim("Para probarla ahora: adarve schedule run · los resultados se ven en adarve ui"))
 	return nil
 }
 
 func scheduleDisable() error {
-	if err := requireAdmin("quitar el análisis programado"); err != nil {
+	if err := requireAdmin("quitar la ronda diaria"); err != nil {
 		return err
 	}
 	sched, err := schedule.New()
@@ -140,26 +141,17 @@ func scheduleDisable() error {
 		return fmt.Errorf("no se pudo quitar la tarea: %w", err)
 	}
 	s := stdoutStyle()
-	fmt.Printf("\n  %s Análisis diario quitado. Los informes guardados se conservan.\n\n", s.Green(report.Sym("✓")))
+	say("\n  %s Ronda diaria quitada. Los informes guardados se quedan.\n\n", s.Green(report.Sym("✓")))
 	return nil
 }
 
 func printScheduleStatus(s report.Style, st schedule.Status) {
-	if st.Mechanism != "" {
-		fmt.Printf("    %s %s\n", s.Dim(pad12("Mediante")), st.Mechanism)
-	}
-	if st.Command != "" {
-		fmt.Printf("    %s %s\n", s.Dim(pad12("Ejecuta")), st.Command)
-	}
-	if st.NextRun != "" {
-		fmt.Printf("    %s %s\n", s.Dim(pad12("Próxima")), st.NextRun)
-	}
-	if st.Detail != "" {
-		fmt.Printf("    %s %s\n", s.Dim(pad12("Estado")), st.Detail)
+	for _, d := range [][2]string{{"Mediante", st.Mechanism}, {"Ejecuta", st.Command}, {"Próxima", st.NextRun}, {"Estado", st.Detail}} {
+		if d[1] != "" {
+			fact(s, "    ", 9, d[0], d[1])
+		}
 	}
 }
-
-func pad12(s string) string { return fmt.Sprintf("%-10s", s) }
 
 func scheduleStatus() error {
 	s := stdoutStyle()
@@ -169,29 +161,34 @@ func scheduleStatus() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	st, err := sched.Get(ctx)
-	fmt.Println()
+	return showSchedule(ctx, s, sched)
+}
+
+func showSchedule(ctx context.Context, s report.Style, sched schedule.Scheduler) error {
+	st, queryErr := sched.Get(ctx)
+	say("\n")
 	switch {
-	case err != nil:
-		fmt.Printf("  %s No se pudo consultar la tarea: %v\n", s.Yellow("!"), err)
+	case queryErr != nil:
+		// Se dice al final, como error: un script no debe tomarlo por «no
+		// hay ninguna ronda programada».
 	case st.Mechanism == "":
-		fmt.Printf("  %s No hay análisis programado. Para programarlo: %s\n", s.Dim("·"), s.Bold("adarve schedule enable"))
+		say("  %s No hay ninguna ronda programada. Para programarla: %s\n", s.Dim("·"), s.Bold(report.Together("adarve schedule enable")))
 	case st.Enabled:
-		fmt.Printf("  %s Análisis diario a las %s\n", s.Green(report.Sym("✓")), s.Bold(st.At))
+		say("  %s Ronda cada día a las %s\n", s.Green(report.Sym("✓")), s.Bold(st.At))
 		printScheduleStatus(s, st)
 		if probes.Privileged() {
-			fmt.Printf("    %s %s\n", s.Dim(pad12("Avisos")), notifyText(loadConfig().Notify))
+			fact(s, "    ", 9, "Avisos", notifyText(loadConfig().Notify))
 		}
 	default:
-		fmt.Printf("  %s Tarea programada pero desactivada\n", s.Yellow("!"))
+		say("  %s La ronda está programada, pero desactivada\n", s.Yellow("!"))
 		printScheduleStatus(s, st)
 	}
 	runs, err := schedule.ReadRuns(schedule.LogPath(config.DataDir()))
 	switch {
 	case err != nil && errors.Is(err, os.ErrPermission):
-		fmt.Printf("  %s %s\n", s.Dim("·"), s.Dim("Sin privilegios no se puede leer el registro de ejecuciones."))
+		say("  %s %s\n", s.Dim("·"), s.Dim("Sin privilegios no se pueden ver las últimas veces."))
 	case len(runs) > 0:
-		fmt.Printf("\n  %s\n", s.Bold("ÚLTIMAS EJECUCIONES"))
+		say("\n  %s\n", s.Bold("ÚLTIMAS VECES"))
 		tb := report.Table{Indent: "  "}
 		tb.Row(report.Styled("FECHA", s.Bold), report.Styled("POSTURA", s.Bold), report.Styled("EXPOSICIÓN", s.Bold), report.Styled("CAMBIOS", s.Bold))
 		for i := len(runs) - 1; i >= 0 && i >= len(runs)-7; i-- {
@@ -199,10 +196,10 @@ func scheduleStatus() error {
 			changes := report.Styled("sin empeorar", s.Dim)
 			var worse []string
 			if r.Regressions > 0 {
-				worse = append(worse, fmt.Sprintf("%d controles empeorados", r.Regressions))
+				worse = append(worse, count(r.Regressions, "control empeorado", "controles empeorados"))
 			}
 			if r.NewExposure > 0 {
-				worse = append(worse, fmt.Sprintf("%d cambios que aumentan la exposición", r.NewExposure))
+				worse = append(worse, count(r.NewExposure, "cambio que aumenta la exposición", "cambios que aumentan la exposición"))
 			}
 			if len(worse) > 0 {
 				changes = report.Styled(strings.Join(worse, ", "), s.Red)
@@ -210,38 +207,75 @@ func scheduleStatus() error {
 			if len(r.Errors) > 0 {
 				changes = report.Styled("error: "+strings.Join(r.Errors, "; "), s.Red)
 			}
-			tb.Row(r.Time.Local().Format("2006-01-02 15:04"), runScanText(r), fmt.Sprintf("%d/100", r.SurfaceScore), changes)
+			tb.Row(r.Time.Local().Format("2006-01-02 15:04"), runScanText(r), runSurfaceText(r), changes)
 		}
-		tb.Write(os.Stdout)
+		tb.Write(stdout())
 		if last := runs[len(runs)-1]; len(last.NotifyErrors) > 0 {
-			fmt.Printf("\n  %s El último aviso no llegó: %s\n    %s\n", s.Yellow("!"), strings.Join(last.NotifyErrors, "; "),
+			say("\n  %s El último aviso no llegó: %s\n    %s\n", s.Yellow("!"), strings.Join(last.NotifyErrors, "; "),
 				s.Dim("Para probarlo: adarve schedule notify"))
 		}
 	}
-	fmt.Println()
+	say("\n")
+	if queryErr != nil {
+		return fmt.Errorf("no se pudo consultar la tarea: %w", queryErr)
+	}
 	return nil
 }
 
-// scheduleRun hace el análisis programado: guarda un escaneo y un análisis
+// scheduleRun hace la ronda programada: guarda un escaneo y un análisis
 // de superficie (comparado con el anterior) y lo anota en schedule.log.
 func scheduleRun() error {
-	if err := requireAdmin("el análisis programado"); err != nil {
+	if err := requireAdmin("hacer la ronda programada"); err != nil {
 		return err
 	}
-	if err := ensureDataDirs(); err != nil {
-		return err
-	}
-	cfg := loadConfig()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	run := schedule.Run{Time: time.Now().UTC()}
+	dirsErr := ensureDataDirs()
+	cfg, err := config.Config{}, dirsErr
+	if err == nil {
+		cfg, err = readConfig()
+	}
+	run, ev := scheduledRun(ctx, cfg, err)
+	run.NotifyErrors = deliver(ctx, cfg.Notify, ev)
+	var logErr error
+	if dirsErr == nil { // si no, ahí puede escribir otro usuario
+		logErr = schedule.AppendRun(schedule.LogPath(config.DataDir()), run)
+	}
+	say("postura %s · %s · exposición %s · %s\n",
+		runScanText(run), count(run.Regressions, "control empeorado", "controles empeorados"),
+		runSurfaceText(run), count(run.NewExposure, "cambio que aumenta la exposición", "cambios que aumentan la exposición"))
+	for _, e := range run.NotifyErrors {
+		sayErr("aviso no enviado: %s\n", e)
+	}
+	switch {
+	case len(run.Errors) > 0:
+		return &ExitError{Code: 1, Msg: strings.Join(run.Errors, "; ")}
+	case run.NewExposure > 0 || run.Regressions > 0:
+		return &ExitError{Code: 3, Msg: "la postura o la exposición han empeorado desde el análisis anterior (adarve scan y adarve surface lo detallan)"}
+	}
+	if logErr != nil {
+		return fmt.Errorf("no se pudo anotar la ejecución: %w", logErr)
+	}
+	return nil
+}
+
+// scheduledRun hace el análisis y devuelve lo que se anota y el aviso que se
+// da. Si las carpetas o config.yaml están mal (err) no analiza nada, porque
+// compararía otro perfil con el de ayer, pero también se anota y se avisa: si
+// no, la ronda dejaría de hacerse sin que nadie lo supiera.
+func scheduledRun(ctx context.Context, cfg config.Config, err error) (schedule.Run, notify.Event) {
+	run := schedule.Run{Time: time.Now().UTC(), ScanUnscored: true, SurfaceUnscored: true}
 	host, _ := os.Hostname()
+	if err != nil {
+		run.Errors = []string{err.Error()}
+		return run, scheduleEvent(host, run, false, false, nil, nil)
+	}
 	var regressions []engine.RuleChange
 	var exposure []surface.Change
 	scanOK, surfaceOK := false, false
 
-	if rep, err := scanReport(ctx, cfg, "", nil, nil, nil); err != nil {
-		run.Errors = append(run.Errors, "escaneo: "+err.Error())
+	if rep, err := scanReport(ctx, cfg, scanOptions{}); err != nil {
+		run.Errors = append(run.Errors, "ronda: "+err.Error())
 	} else {
 		attachScanChanges(cfg, rep)
 		if _, _, _, _, err := saveReport(cfg, rep); err != nil {
@@ -271,7 +305,7 @@ func scheduleRun() error {
 				_ = config.GrantUserRead(dir)
 			}
 			surfaceOK = true
-			run.SurfaceScore = srep.Score
+			run.SurfaceScore, run.SurfaceUnscored = srep.Score, false
 			if srep.Host.Hostname != "" {
 				host = srep.Host.Hostname
 			}
@@ -285,23 +319,7 @@ func scheduleRun() error {
 			}
 		}
 	}
-	run.NotifyErrors = deliver(ctx, cfg.Notify, scheduleEvent(host, run, scanOK, surfaceOK, regressions, exposure))
-	logErr := schedule.AppendRun(schedule.LogPath(config.DataDir()), run)
-	fmt.Printf("postura %s · %d controles empeorados · exposición %d/100 · %d cambios que aumentan la exposición\n",
-		runScanText(run), run.Regressions, run.SurfaceScore, run.NewExposure)
-	for _, e := range run.NotifyErrors {
-		fmt.Fprintln(os.Stderr, "aviso no enviado:", e)
-	}
-	switch {
-	case len(run.Errors) > 0:
-		return &ExitError{Code: 1, Msg: strings.Join(run.Errors, "; ")}
-	case run.NewExposure > 0 || run.Regressions > 0:
-		return &ExitError{Code: 3, Msg: "la postura o la exposición han empeorado desde el análisis anterior (adarve scan y adarve surface lo detallan)"}
-	}
-	if logErr != nil {
-		return fmt.Errorf("no se pudo anotar la ejecución: %w", logErr)
-	}
-	return nil
+	return run, scheduleEvent(host, run, scanOK, surfaceOK, regressions, exposure)
 }
 
 // runScanText es la postura de una ejecución programada para mostrarla.
@@ -310,4 +328,12 @@ func runScanText(r schedule.Run) string {
 		return "sin evaluar"
 	}
 	return fmt.Sprintf("%d/100", r.ScanScore)
+}
+
+// runSurfaceText es su exposición.
+func runSurfaceText(r schedule.Run) string {
+	if r.SurfaceUnscored {
+		return "sin evaluar"
+	}
+	return fmt.Sprintf("%d/100", r.SurfaceScore)
 }

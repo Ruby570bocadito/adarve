@@ -41,12 +41,18 @@ references:
   nist: [SC-8, SC-23]
   mitre_techniques: [T1557]
 check:
-  probe: registry
-  path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters
-  name: LDAPServerIntegrity
-  op: eq
-  expected: 2
-  default: 1
+  # Windows Server 2025 la exige si no se configura nada, y tiene además una
+  # directiva para exigirla (LDAPServerEnforceIntegrity) que manda sobre el
+  # nivel de firma. Un DC actualizado conserva el nivel que tenía: con un 1 y
+  # sin esa directiva no se puede asegurar que la exija.
+  any:
+    - {label: nivel de firma, when: ['!windows-build-26100'], probe: registry, path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters, name: LDAPServerIntegrity, op: eq, expected: 2, default: 1}
+    - {label: firma exigida, when: [windows-build-26100], probe: registry, path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters, name: LDAPServerEnforceIntegrity, op: eq, expected: 1}
+    - {label: nivel de firma, when: [windows-build-26100], probe: registry, path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters, name: LDAPServerIntegrity, op: eq, expected: 2}
+    - when: [windows-build-26100]
+      all:
+        - {label: sin directiva que la exija, probe: registry, path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters, name: LDAPServerEnforceIntegrity, op: absent}
+        - {label: nivel de firma, probe: registry, path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters, name: LDAPServerIntegrity, op: eq, expected: 2, default: 2}
 remediation:
   summary: Habilitar "Domain controller - LDAP server signing requirements" = Require signing.
   breaking_risk: high
@@ -69,12 +75,11 @@ references:
   nist: [SC-23]
   mitre_techniques: [T1557]
 check:
-  probe: registry
-  path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters
-  name: LdapEnforceChannelBinding
-  op: gte
-  expected: 1
-  default: 0
+  # Sin configurar, está en «nunca» hasta Windows Server 2022 y en «cuando sea
+  # compatible» desde Windows Server 2025.
+  any:
+    - {when: ['!windows-build-26100'], probe: registry, path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters, name: LdapEnforceChannelBinding, op: gte, expected: 1, default: 0}
+    - {when: [windows-build-26100], probe: registry, path: HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters, name: LdapEnforceChannelBinding, op: gte, expected: 1, default: 1}
 remediation:
   summary: Fijar "Domain controller - LDAP server channel binding token requirements" en "When supported" o "Always".
   breaking_risk: medium
@@ -91,6 +96,7 @@ rationale: Los tickets RC4 permiten Kerberoasting y crackeo rápido de cuentas d
 category: Active Directory
 severity: high
 platforms: [windows]
+requires: [windows-joined]
 profiles: [win-workstation-l2, win-server-l2, win-dc-l1]
 references:
   nist: [SC-13, IA-5]

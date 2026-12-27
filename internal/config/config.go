@@ -13,12 +13,14 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -42,9 +44,11 @@ type Config struct {
 		ReleasesURL string `yaml:"releases_url"`
 	} `yaml:"update"`
 	Notify Notify `yaml:"notify"`
+	// Warnings son las claves que Load no conoce, con su línea.
+	Warnings []string `yaml:"-"`
 }
 
-// Notify configura los avisos del análisis programado.
+// Notify configura los avisos de la ronda diaria.
 type Notify struct {
 	// Webhook recibe el aviso (ntfy, Slack, Discord, Teams o JSON). Su
 	// dirección suele llevar un secreto: el fichero solo lo leen los
@@ -57,15 +61,27 @@ type Notify struct {
 	When string `yaml:"when,omitempty"`
 }
 
+// folder es una carpeta de Adarve y la que usaba Bastion, su nombre anterior.
+type folder struct{ dir, legacy string }
+
+// Carpetas del sistema. Variables para los tests.
+var configFolder, dataFolder = systemFolders()
+
+func systemFolders() (conf, data folder) {
+	if runtime.GOOS == "windows" {
+		pd := sysdir.ProgramData() // no %ProgramData%: el usuario puede cambiarla
+		f := folder{filepath.Join(pd, "Adarve"), filepath.Join(pd, "Bastion")}
+		return f, f
+	}
+	return folder{"/etc/adarve", "/etc/bastion"}, folder{"/var/lib/adarve", "/var/lib/bastion"}
+}
+
 // ConfigDir es el directorio de configuración.
 func ConfigDir() string {
 	if h := Env("HOME"); h != "" {
 		return h
 	}
-	if runtime.GOOS == "windows" {
-		return programData()
-	}
-	return migrated("/etc/adarve", "/etc/bastion")
+	return migrated(configFolder.dir, configFolder.legacy)
 }
 
 // DataDir es el directorio de datos (informes, instantáneas).
@@ -73,15 +89,7 @@ func DataDir() string {
 	if h := Env("HOME"); h != "" {
 		return h
 	}
-	if runtime.GOOS == "windows" {
-		return programData()
-	}
-	return migrated("/var/lib/adarve", "/var/lib/bastion")
-}
-
-func programData() string {
-	pd := sysdir.ProgramData() // no %ProgramData%: el usuario puede cambiarla
-	return migrated(filepath.Join(pd, "Adarve"), filepath.Join(pd, "Bastion"))
+	return migrated(dataFolder.dir, dataFolder.legacy)
 }
 
 // Env lee la variable ADARVE_<name> o, si no está definida, la antigua
@@ -109,6 +117,38 @@ func migrated(dir, legacy string) string {
 		return legacy
 	}
 	return dir
+}
+
+// relocate pone al día las rutas de text (una ruta o el contenido de
+// config.yaml) que siguen apuntando a las carpetas de Bastion. "bastion init"
+// las escribía enteras en config.yaml: con las carpetas ya trasladadas, los
+// informes irían a otro sitio y las reglas propias dejarían de cargarse. En
+// Windows, además, cualquier usuario podría volver a crear la carpeta de
+// Bastion y poner en ella las suyas.
+func relocate(text string) string {
+	if Env("HOME") != "" {
+		return text
+	}
+	for _, f := range []folder{configFolder, dataFolder} {
+		if migrated(f.dir, f.legacy) == f.dir {
+			text = f.relocated(text)
+		}
+	}
+	return text
+}
+
+// relocated cambia en text la carpeta de Bastion por la de Adarve, que solo se
+// distinguen en el último nombre. Lo que solo empieza igual (/etc/bastion2) no
+// cambia. En Windows no importan las mayúsculas y las barras pueden ir dobles,
+// como en una cadena de YAML entre comillas.
+func (f folder) relocated(text string) string {
+	cut := strings.LastIndexAny(f.legacy, `\/`) + 1
+	parent, name, flags := regexp.QuoteMeta(f.legacy[:cut]), regexp.QuoteMeta(f.legacy[cut:]), "m"
+	if strings.Contains(f.legacy, `\`) {
+		parent, flags = strings.ReplaceAll(parent, `\\`, `[\\/]+`), "im"
+	}
+	re := regexp.MustCompile(`(?` + flags + `)(^|[\s"'\[,])(` + parent + `)` + name + `([\\/"',\]]|[ \t]+#|[ \t\r]*$)`)
+	return re.ReplaceAllString(text, "${1}${2}"+f.dir[cut:]+"${3}")
 }
 
 // UserReportsDir es el directorio de informes del usuario actual. Se usa
@@ -166,7 +206,32 @@ func Load() (Config, error) {
 	if c.Profile == "" {
 		c.Profile = "auto"
 	}
+	c.Reports.Dir = relocate(c.Reports.Dir)
+	for i, d := range c.Rules.ExtraDirs {
+		c.Rules.ExtraDirs[i] = relocate(d)
+	}
+	c.Warnings = unknownKeys(b)
 	return c, nil
+}
+
+var reUnknownKey = regexp.MustCompile(`^line (\d+): field (.+) not found in type`)
+
+// unknownKeys busca las claves de config.yaml que Adarve no conoce. Con una
+// errata ("profle: win-server-l2") el valor no se aplicaba y nadie lo decía.
+func unknownKeys(b []byte) []string {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	var te *yaml.TypeError
+	if !errors.As(dec.Decode(new(Config)), &te) {
+		return nil
+	}
+	var out []string
+	for _, msg := range te.Errors {
+		if m := reUnknownKey.FindStringSubmatch(msg); m != nil {
+			out = append(out, fmt.Sprintf("%s, línea %s: no se conoce la clave %q, así que se ignora", File(), m[1], m[2]))
+		}
+	}
+	return out
 }
 
 const defaultFile = `# Configuración de Adarve · https://github.com/Ruby570bocadito/adarve
@@ -194,7 +259,7 @@ update:
   # Debe servir <url>/latest/download/version.txt y <url>/download/<tag>/<fichero>.
   # releases_url: https://mirror.interno/adarve/releases
 
-# Avisos del análisis programado ("adarve schedule"). Cada ejecución queda en
+# Avisos de la ronda diaria ("adarve schedule"). Cada ejecución queda en
 # el Visor de eventos (Windows) o en syslog (Linux); además, un webhook
 # opcional. Se configura con: adarve schedule notify --set <url>
 # notify:
@@ -207,10 +272,12 @@ update:
 type InitResult struct {
 	Created []string
 	Config  string
+	// Relocated: config.yaml tenía rutas de Bastion y se han cambiado.
+	Relocated bool
 }
 
-// Init crea los directorios y un config.yaml por defecto si no existe.
-// No sobrescribe nunca una configuración existente.
+// Init crea los directorios y un config.yaml por defecto si no existe. De
+// una configuración existente solo cambia las rutas de Bastion (ver relocate).
 func Init() (InitResult, error) {
 	var res InitResult
 	d := Default()
@@ -242,7 +309,25 @@ func Init() (InitResult, error) {
 	if err := GrantUserRead(d.Reports.Dir); err != nil {
 		return res, err
 	}
+	// Al final, con la carpeta ya restringida: antes, otro usuario podría
+	// tener un enlace preparado donde se escribe.
+	b, err := os.ReadFile(res.Config)
+	if err != nil {
+		return res, err
+	}
+	if text := relocate(string(b)); text != string(b) {
+		res.Relocated = true
+		return res, writeConfig(res.Config, text)
+	}
 	return res, nil
+}
+
+func writeConfig(path, text string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(text), 0o640); err != nil { // #nosec G703 G306 -- config.yaml en ConfigDir, junto al original
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // SetNotify guarda la configuración de avisos en config.yaml. Solo cambia
@@ -292,9 +377,5 @@ func SetNotify(n Notify) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(text), 0o640); err != nil { // #nosec G703 G306 -- config.yaml en ConfigDir, junto al original
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeConfig(path, text)
 }

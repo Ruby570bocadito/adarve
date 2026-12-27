@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Ruby570bocadito/adarve/internal/probes"
 )
@@ -38,12 +37,10 @@ func runFwPS(ctx context.Context, script string, env ...string) (string, error) 
 	defer cancel()
 	exe := probes.System32(`WindowsPowerShell\v1.0\powershell.exe`)
 	cmd := exec.CommandContext(ctx, exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; "+script)
+	probes.Isolate(cmd)
 	cmd.Env = probes.PSEnviron(env...)
 	b, err := cmd.CombinedOutput()
-	out := string(b)
-	if !utf8.Valid(b) {
-		out = probes.DecodeConsole(b)
-	}
+	out := consoleText(b)
 	if err != nil {
 		return out, fmt.Errorf("%s: %v: %s", filepath.Base(exe), err, strings.TrimSpace(out))
 	}

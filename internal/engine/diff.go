@@ -22,19 +22,72 @@ type RuleChange struct {
 // alguien que ha deshecho un ajuste) y los que se han corregido.
 type Changes struct {
 	Since       time.Time    `json:"since"`
-	ScoreBefore int          `json:"score_before"`
-	Regressions []RuleChange `json:"regressions"` // superado → fallido
-	Fixed       []RuleChange `json:"fixed"`       // fallido → superado
+	ScoreBefore int          `json:"score_before"` // con los mismos controles, si este escaneo es de una parte
+	Regressions []RuleChange `json:"regressions"`  // superado → fallido
+	Fixed       []RuleChange `json:"fixed"`        // fallido → superado
+	// UnscoredBefore: la otra vez no se pudo evaluar ningún control, así que
+	// ScoreBefore es 0 pero no es una puntuación.
+	UnscoredBefore bool `json:"unscored_before,omitempty"`
+}
+
+// ScoreChange es lo que ha cambiado la puntuación desde el escaneo anterior.
+// ok es false si no lo hay o si alguno de los dos no tiene puntuación.
+func (r *Report) ScoreChange() (points int, ok bool) {
+	if r.Changes == nil || r.Changes.UnscoredBefore || !r.Score.Scored {
+		return 0, false
+	}
+	return r.Score.Value - r.Changes.ScoreBefore, true
 }
 
 // Diff compara dos escaneos. Solo cuenta los controles evaluados en ambos;
 // los errores, los no evaluados y las excepciones no son cambios.
 func Diff(prev, cur *Report) *Changes {
-	ch := &Changes{Since: prev.FinishedAt, ScoreBefore: prev.Score.Value, Regressions: []RuleChange{}, Fixed: []RuleChange{}}
-	before := map[string]Status{}
+	return DiffLast(cur, func() *Report {
+		r := prev
+		prev = nil
+		return r
+	})
+}
+
+// DiffLast compara cur con el último escaneo guardado (nil si no hay). older da
+// los guardados del más reciente al más antiguo, y nil cuando no quedan.
+//
+// Un control que la última vez no se pudo leer se compara con la última vez que
+// sí. Si no, con superado, error y fallido en tres rondas seguidas, el
+// empeoramiento no saldría en ninguna. Los más antiguos solo se piden entonces.
+func DiffLast(cur *Report, older func() *Report) *Changes {
+	prev := older()
+	if prev == nil {
+		return nil
+	}
+	score := prev.Score
+	if cur.Filtered {
+		score = scoreOf(prev, cur)
+	}
+	ch := &Changes{Since: prev.FinishedAt, ScoreBefore: score.Value, UnscoredBefore: !score.Scored, Regressions: []RuleChange{}, Fixed: []RuleChange{}}
+	before, unread := map[string]Status{}, map[string]bool{}
 	for _, r := range prev.Results {
 		if r.Rule != nil {
 			before[r.Rule.ID] = r.Status
+			unread[r.Rule.ID] = r.Status == Error || r.Status == Skipped
+		}
+	}
+	pending := map[string]bool{} // evaluados ahora y no la última vez
+	for _, r := range cur.Results {
+		if r.Rule != nil && unread[r.Rule.ID] && (r.Status == Pass || r.Status == Fail) {
+			pending[r.Rule.ID] = true
+		}
+	}
+	for len(pending) > 0 {
+		rep := older()
+		if rep == nil {
+			break
+		}
+		for _, r := range rep.Results {
+			if r.Rule != nil && pending[r.Rule.ID] && r.Status != Error && r.Status != Skipped {
+				before[r.Rule.ID] = r.Status
+				delete(pending, r.Rule.ID)
+			}
 		}
 	}
 	for _, r := range cur.Results {
@@ -62,4 +115,21 @@ func Diff(prev, cur *Report) *Changes {
 		})
 	}
 	return ch
+}
+
+// scoreOf es la puntuación de prev contando solo los controles de cur.
+func scoreOf(prev, cur *Report) Score {
+	in := map[string]bool{}
+	for _, r := range cur.Results {
+		if r.Rule != nil {
+			in[r.Rule.ID] = true
+		}
+	}
+	var same []Result
+	for _, r := range prev.Results {
+		if r.Rule != nil && in[r.Rule.ID] {
+			same = append(same, r)
+		}
+	}
+	return ComputeScore(same)
 }

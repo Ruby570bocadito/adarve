@@ -43,6 +43,7 @@ func runPS(ctx context.Context, script string, env ...string) (string, error) {
 	defer cancel()
 	exe := probes.System32(`WindowsPowerShell\v1.0\powershell.exe`)
 	cmd := exec.CommandContext(ctx, exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; "+psTask+script)
+	probes.Isolate(cmd)
 	cmd.Env = probes.PSEnviron(env...)
 	b, err := cmd.CombinedOutput()
 	out := string(b)
@@ -121,30 +122,57 @@ func (taskScheduler) DisarmDeadman(ctx context.Context, id string, stop bool) er
 	return err
 }
 
+// psMissing explica por qué Get-ScheduledTask no encuentra la tarea $tn de la
+// carpeta $tp. Para él es lo mismo que no exista que no poder verla (sin
+// privilegios), así que se pregunta al servicio, que sí las distingue.
+const psMissing = `try { $s = New-Object -ComObject Schedule.Service; $s.Connect(); $null = $s.GetFolder($tp.TrimEnd('\')).GetTask($tn); $h = 0 } ` +
+	`catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; $h = $e.HResult }; ` +
+	`@{hresult='{0:X8}' -f $h} | ConvertTo-Json -Compress`
+
+// psDescribe describe la tarea $t y su última ejecución $i. Las fechas van en
+// el formato 's': en los demás, los dos puntos y hasta el año dependen del
+// idioma del equipo (07.45 en Finlandia, 1448 en Arabia Saudí).
+const psDescribe = `$s = { param($d) if ($d -and $d.Year -gt 2000) { $d.ToString('s') } else { '' } }; ` +
+	`$at = ''; if ($t.Triggers.Count -gt 0 -and $t.Triggers[0].StartBoundary) { $at = & $s ([datetime]$t.Triggers[0].StartBoundary) }; ` +
+	`@{state=[string]$t.State; at=$at; exe=[string]$t.Actions[0].Execute; args=[string]$t.Actions[0].Arguments; ` +
+	`next=(& $s $i.NextRunTime); last=(& $s $i.LastRunTime); result=[int64]$i.LastTaskResult} | ConvertTo-Json -Compress`
+
 func (taskScheduler) Get(ctx context.Context) (Status, error) {
 	out, err := runPS(ctx, `$t = Get-ScheduledTask -TaskPath $tp -TaskName $tn -ErrorAction SilentlyContinue; `+
-		`if (-not $t) { '{}'; return }; $i = $t | Get-ScheduledTaskInfo; `+
-		`$at = ''; if ($t.Triggers.Count -gt 0 -and $t.Triggers[0].StartBoundary) { $at = ([datetime]$t.Triggers[0].StartBoundary).ToString('HH:mm') }; `+
-		`@{state=[string]$t.State; at=$at; exe=[string]$t.Actions[0].Execute; args=[string]$t.Actions[0].Arguments; `+
-		`next=$(if ($i.NextRunTime) { $i.NextRunTime.ToString('yyyy-MM-dd HH:mm') } else { '' }); `+
-		`last=$(if ($i.LastRunTime -and $i.LastRunTime.Year -gt 2000) { $i.LastRunTime.ToString('yyyy-MM-dd HH:mm') } else { '' }); `+
-		`result=[int64]$i.LastTaskResult} | ConvertTo-Json -Compress`)
+		`if (-not $t) { `+psMissing+`; return }; $i = $t | Get-ScheduledTaskInfo; `+psDescribe)
 	if err != nil {
 		return Status{}, err
 	}
+	return parseTask(out)
+}
+
+// parseTask lee lo que escriben psMissing y psDescribe.
+func parseTask(out string) (Status, error) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	var v struct {
-		State, At, Exe, Args, Next, Last string
-		Result                           int64
+		HResult, State, At, Exe, Args, Next, Last string
+		Result                                    int64
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(lines[len(lines)-1])), &v); err != nil {
 		return Status{}, fmt.Errorf("respuesta inesperada del Programador de tareas: %s", strings.TrimSpace(out))
 	}
-	if v.Exe == "" {
+	switch v.HResult {
+	case "":
+	case "80070002", "80070003": // ni la tarea ni, quizá, su carpeta
 		return Status{}, nil
+	case "80070005", "00000000":
+		return Status{}, ErrHidden
+	default:
+		return Status{}, fmt.Errorf("el Programador de tareas responde con el error 0x%s", v.HResult)
+	}
+	show := func(s, layout string) string {
+		if d, err := time.Parse("2006-01-02T15:04:05", s); err == nil {
+			return d.Format(layout)
+		}
+		return s
 	}
 	st := Status{Enabled: !strings.EqualFold(v.State, "Disabled"), Mechanism: `Programador de tareas (` + taskPath + taskName + `)`,
-		At: v.At, Command: `"` + v.Exe + `" ` + v.Args, NextRun: v.Next}
+		At: show(v.At, "15:04"), Command: `"` + v.Exe + `" ` + v.Args, NextRun: show(v.Next, "2006-01-02 15:04")}
 	if v.Last != "" {
 		// Los fallos de la tarea son HRESULT (0x80070002: no encuentra el
 		// ejecutable); los códigos de Adarve (0, 1, 3) se ven en decimal.
@@ -152,7 +180,7 @@ func (taskScheduler) Get(ctx context.Context) (Status, error) {
 		if v.Result > 255 {
 			code = fmt.Sprintf("0x%08X", uint32(v.Result)) // #nosec G115 -- HRESULT de 32 bits
 		}
-		st.Detail = fmt.Sprintf("última ejecución %s, código %s", v.Last, code)
+		st.Detail = fmt.Sprintf("última ejecución %s, código %s", show(v.Last, "2006-01-02 15:04"), code)
 	}
 	return st, nil
 }

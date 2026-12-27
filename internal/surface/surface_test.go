@@ -273,7 +273,7 @@ func TestFirewallEvaluate(t *testing.T) {
 		},
 		Rules: []FirewallRule{
 			// Como la crea Tailscale: cualquier puerto, pero solo hacia las IP de Tailscale.
-			{Name: "Tailscale-In", Allow: true, Protocol: 256, Profiles: 3, Local: "100.127.45.81,fd7a:115c:a1e0::bf01:2dbf", Remote: "*"},
+			{Name: "Tailscale-In", Allow: true, Protocol: 256, Profiles: 3, Local: "100.101.102.101,fd7a:115c:a1e0::1234", Remote: "*"},
 			{Name: "OpenSSH SSH Server (sshd)", Allow: true, Protocol: 6, LocalPorts: "22", Profiles: 0x7fffffff, Local: "*", Remote: "*"},
 			{Name: "Compartir archivos e impresoras (SMB de entrada)", Allow: true, Protocol: 6, LocalPorts: "445", App: "System", Profiles: 2, Remote: "LocalSubnet"},
 			{Name: "Detección de redes (SSDP de entrada)", Allow: true, Protocol: 17, LocalPorts: "1900", Service: "SSDPSRV", Profiles: 2, Remote: "LocalSubnet"},
@@ -293,8 +293,8 @@ func TestFirewallEvaluate(t *testing.T) {
 		{"RDP solo por Tailscale", Port{Proto: "tcp", Port: 3389, Addresses: all, Process: "svchost.exe", Services: []string{"TermService"}}, FirewallLimited, "Tailscale"},
 		{"SSH abierto (una regla sin límites gana)", Port{Proto: "tcp", Port: 22, Addresses: all, Process: "sshd.exe"}, FirewallOpen, ""},
 		{"SMB: red local y Tailscale", Port{Proto: "tcp", Port: 445, Addresses: all, Process: "System"}, FirewallLimited, "la red local y Tailscale"},
-		{"NetBIOS en la IP de la LAN: Tailscale-In no lo cubre", Port{Proto: "udp", Port: 137, Addresses: []string{"192.168.1.131"}, Process: "System"}, FirewallFiltered, ""},
-		{"tailscaled en su IP", Port{Proto: "tcp", Port: 52722, Addresses: []string{"100.127.45.81"}, Process: "tailscaled.exe"}, FirewallLimited, "Tailscale"},
+		{"NetBIOS en la IP de la LAN: Tailscale-In no lo cubre", Port{Proto: "udp", Port: 137, Addresses: []string{"192.168.1.20"}, Process: "System"}, FirewallFiltered, ""},
+		{"tailscaled en su IP", Port{Proto: "tcp", Port: 52722, Addresses: []string{"100.101.102.101"}, Process: "tailscaled.exe"}, FirewallLimited, "Tailscale"},
 		{"Steam TCP abierto", Port{Proto: "tcp", Port: 27036, Addresses: []string{"0.0.0.0"}, Process: "steam.exe"}, FirewallOpen, ""},
 		{"Steam UDP bloqueado", Port{Proto: "udp", Port: 27036, Addresses: []string{"0.0.0.0"}, Process: "steam.exe"}, FirewallFiltered, ""},
 		{"Sunshine por cable y por Tailscale", Port{Proto: "tcp", Port: 47989, Addresses: []string{"0.0.0.0"}, Process: "sunshine.exe"}, FirewallLimited, "Tailscale y en red cableada"},
@@ -318,12 +318,24 @@ func TestFirewallEvaluate(t *testing.T) {
 		t.Errorf("firewall desactivado: %+v", a)
 	}
 	fw.Profiles[2].Enabled = true
+	// Con «bloquear todas las conexiones entrantes» no valen las reglas de
+	// permiso, pero en ese perfil: en los demás siguen abriendo.
+	fw.Rules = append(fw.Rules, FirewallRule{Name: "Todo", Allow: true, Protocol: 256, Profiles: 6})
+	fw.Profiles[2].BlockAll = true
+	if a := fw.Evaluate(cases[1].p); a.State != FirewallOpen || len(fw.AllowAll()) != 1 {
+		t.Errorf("bloqueado solo en Público: %+v, %+v", a, fw.AllowAll())
+	}
+	fw.Profiles[1].BlockAll = true
+	if a := fw.Evaluate(cases[1].p); a.State != FirewallFiltered || !strings.Contains(a.Why, "Privado bloquea todas las conexiones entrantes") || len(fw.AllowAll()) != 0 {
+		t.Errorf("bloqueado en todos: %+v, %+v", a, fw.AllowAll())
+	}
+	fw.Profiles[1].BlockAll, fw.Profiles[2].BlockAll, fw.Rules = false, false, fw.Rules[:len(fw.Rules)-1]
 
 	// En el análisis: lo filtrado no cuenta, lo limitado baja un nivel.
 	inv := Inventory{Firewall: fw, Listeners: []Listener{
 		{Proto: "tcp", Address: "0.0.0.0", Port: 3389, Scope: ScopeNetwork, Process: "svchost.exe", Services: []string{"TermService"}},
 		{Proto: "tcp", Address: "::", Port: 3389, Scope: ScopeNetwork, Process: "svchost.exe", Services: []string{"TermService"}},
-		{Proto: "udp", Address: "192.168.1.131", Port: 137, Scope: ScopeNetwork, PID: 4, Process: "System"},
+		{Proto: "udp", Address: "192.168.1.20", Port: 137, Scope: ScopeNetwork, PID: 4, Process: "System"},
 		{Proto: "udp", Address: "0.0.0.0", Port: 5353, Scope: ScopeNetwork, Process: "chrome.exe"},
 	}}
 	rep := Analyze(inv, platform.Info{}, "test", time.Now())
@@ -384,7 +396,7 @@ func TestStoreAppAndAllowAllRules(t *testing.T) {
 }
 
 func TestUserOwnedRules(t *testing.T) {
-	const rafag = "S-1-5-21-1236394060-1900707475-1329702642-1001"
+	const ana = "S-1-5-21-1111111111-2222222222-3333333333-1001"
 	fw := &Firewall{
 		Profiles: []FirewallProfile{
 			{Name: "Dominio", Bit: 1, Enabled: true, BlockInbound: true},
@@ -393,8 +405,8 @@ func TestUserOwnedRules(t *testing.T) {
 		},
 		// Las reglas reales del equipo de la prueba: sin programa ni paquete, pero de un usuario.
 		Rules: []FirewallRule{
-			{Name: "XBOX", Allow: true, Protocol: 256, Profiles: 3, Local: "*", Remote: "*", UserOwner: rafag},
-			{Name: "Xbox", Allow: true, Protocol: 256, Profiles: 3, Local: "*", Remote: "*", UserOwner: rafag},
+			{Name: "XBOX", Allow: true, Protocol: 256, Profiles: 3, Local: "*", Remote: "*", UserOwner: ana},
+			{Name: "Xbox", Allow: true, Protocol: 256, Profiles: 3, Local: "*", Remote: "*", UserOwner: ana},
 		},
 	}
 	all := []string{"0.0.0.0", "::"}
@@ -405,10 +417,10 @@ func TestUserOwnedRules(t *testing.T) {
 	}{
 		{"RDP (servicio del sistema)", Port{Proto: "tcp", Port: 3389, Addresses: all, Process: "svchost.exe", Services: []string{"TermService"}, UserSID: "S-1-5-20"}, FirewallFiltered},
 		{"SMB (System)", Port{Proto: "tcp", Port: 445, Addresses: all, Process: "System", UserSID: "S-1-5-18"}, FirewallFiltered},
-		{"NinjaTrader del usuario", Port{Proto: "tcp", Port: 4530, Addresses: all, Process: "NinjaTrader.exe", UserSID: rafag}, FirewallOpen},
+		{"Facturas del usuario", Port{Proto: "tcp", Port: 4530, Addresses: all, Process: "Facturas.exe", UserSID: ana}, FirewallOpen},
 		{"programa de otro usuario", Port{Proto: "tcp", Port: 8080, Addresses: all, Process: "app.exe", UserSID: "S-1-5-21-9-9-9-1002"}, FirewallFiltered},
 		{"tailscaled (servicio, sin usuario conocido)", Port{Proto: "udp", Port: 41641, Addresses: all, Process: "tailscaled.exe", Services: []string{"Tailscale"}}, FirewallFiltered},
-		{"programa sin usuario conocido", Port{Proto: "tcp", Port: 8766, Addresses: all, Process: "AutoClaw.exe"}, FirewallOpen},
+		{"programa sin usuario conocido", Port{Proto: "tcp", Port: 8766, Addresses: all, Process: "Escaner.exe"}, FirewallOpen},
 	}
 	for _, c := range cases {
 		if a := fw.Evaluate(c.p); a.State != c.state {
@@ -430,13 +442,13 @@ func TestUserOwnedRules(t *testing.T) {
 }
 
 func TestParseAddrs(t *testing.T) {
-	set := parseAddrs("100.127.45.81/255.255.255.255,fd7a:115c:a1e0::/48,10.0.0.1-10.0.0.9")
-	for ip, want := range map[string]bool{"100.127.45.81": true, "100.127.45.82": false, "fd7a:115c:a1e0::1": true, "10.0.0.5": true, "10.0.0.10": false} {
+	set := parseAddrs("100.101.102.101/255.255.255.255,fd7a:115c:a1e0::/48,10.0.0.1-10.0.0.9")
+	for ip, want := range map[string]bool{"100.101.102.101": true, "100.101.102.102": false, "fd7a:115c:a1e0::1": true, "10.0.0.5": true, "10.0.0.10": false} {
 		if got := set.contains(net.ParseIP(ip)); got != want {
 			t.Errorf("%s: %v, quiero %v", ip, got, want)
 		}
 	}
-	if d := joinHuman(parseAddrs("100.127.45.81,fd7a:115c:a1e0::bf01:2dbf").describe(true)); d != "Tailscale" {
+	if d := joinHuman(parseAddrs("100.101.102.101,fd7a:115c:a1e0::1234").describe(true)); d != "Tailscale" {
 		t.Errorf("describe Tailscale: %q", d)
 	}
 	if d := joinHuman(parseAddrs("LocalSubnet").describe(false)); d != "la red local" {
@@ -451,12 +463,12 @@ func TestParsePSFirewall(t *testing.T) {
 	data := map[string]any{
 		"profiles": []any{
 			map[string]any{"Bit": 1.0, "Enabled": true, "BlockInbound": true, "Active": false},
-			map[string]any{"Bit": 2.0, "Enabled": true, "BlockInbound": true, "Active": true},
+			map[string]any{"Bit": 2.0, "Enabled": true, "BlockInbound": true, "BlockAll": true, "Active": true},
 		},
-		"rules": map[string]any{"N": "Tailscale-In", "A": 1.0, "P": 256.0, "L": "*", "App": "", "S": "", "Pr": 3.0, "LA": "100.127.45.81", "R": "*", "I": "", "IT": "All"},
+		"rules": map[string]any{"N": "Tailscale-In", "A": 1.0, "P": 256.0, "L": "*", "App": "", "S": "", "Pr": 3.0, "LA": "100.101.102.101", "R": "*", "I": "", "IT": "All"},
 	}
 	fw := parsePSFirewall(data)
-	if fw == nil || len(fw.Profiles) != 2 || fw.Profiles[1].Name != "Privado" || !fw.Profiles[1].Active || fw.InboundRules != 1 || !fw.Rules[0].Allow || fw.Rules[0].Local != "100.127.45.81" {
+	if fw == nil || len(fw.Profiles) != 2 || fw.Profiles[1].Name != "Privado" || !fw.Profiles[1].Active || !fw.Profiles[1].BlockAll || fw.Profiles[0].BlockAll || fw.InboundRules != 1 || !fw.Rules[0].Allow || fw.Rules[0].Local != "100.101.102.101" {
 		t.Errorf("firewall: %+v", fw)
 	}
 	if parsePSFirewall(map[string]any{}) != nil {
@@ -465,16 +477,16 @@ func TestParsePSFirewall(t *testing.T) {
 }
 
 func TestParseRegRule(t *testing.T) {
-	const rafag = "S-1-5-21-1236394060-1900707475-1329702642-1001"
+	const ana = "S-1-5-21-1111111111-2222222222-3333333333-1001"
 	// Cadenas como las que guarda Windows 11 en
 	// HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules.
 	raw := []string{
 		`v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=445|RA4=LocalSubnet|RA6=LocalSubnet|App=System|Name=@FirewallAPI.dll,-28502|Desc=@FirewallAPI.dll,-28503|EmbedCtxt=@FirewallAPI.dll,-28502|`,
 		`v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=445|App=System|Name=Solo controlador de WFD (TCP de entrada)|EmbedCtxt=@wfdprov.dll,-100|TTK=WFDKmDriver|`,
 		`v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Public|LPort=1900|App=%SystemRoot%\system32\svchost.exe|Svc=Ssdpsrv|Name=Detección de red de Teredo (SSDP de entrada)|Edge=TRUE|TTK=UPnP|`,
-		`v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Domain|Profile=Private|Name=XBOX|LUOwn=` + rafag + `|AppPkgId=S-1-15-2-1430448594-2639229838-973813799-439329657-1197984847-4069523365-1300003023|EmbedCtxt=XBOX|Platform=2:6:2|Platform2=GTEQ|`,
+		`v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Domain|Profile=Private|Name=XBOX|LUOwn=` + ana + `|AppPkgId=S-1-15-2-1430448594-2639229838-973813799-439329657-1197984847-4069523365-1300003023|EmbedCtxt=XBOX|Platform=2:6:2|Platform2=GTEQ|`,
 		`v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Private|Name=@{Microsoft.WindowsStore_22409.1401.5.0_x64__8wekyb3d8bbwe?ms-resource://Microsoft.WindowsStore/Resources/StoreTitle}|PFN=Microsoft.WindowsStore_8wekyb3d8bbwe|`,
-		`v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Domain|Profile=Private|LA4=100.127.45.81|LA6=fd7a:115c:a1e0::bf01:2dbf|Name=Tailscale-In|`,
+		`v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Domain|Profile=Private|LA4=100.101.102.101|LA6=fd7a:115c:a1e0::1234|Name=Tailscale-In|`,
 		`v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Public|LPort=3389|App=%SystemRoot%\system32\svchost.exe|Svc=termservice|Name=Escritorio remoto - Modo usuario (TCP de entrada)|`,
 		`v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=5986|Name=WinRM con IPsec|Security=AuthenticateEncrypt|`,
 		`v2.33|Action=Allow|Active=FALSE|Dir=In|Protocol=6|LPort=22|Name=Desactivada|`,
@@ -499,13 +511,13 @@ func TestParseRegRule(t *testing.T) {
 	if wfd.Profiles != 7 || wfd.Trust != "WFDKmDriver" {
 		t.Errorf("WFD: sin Profile son todos y TTK es un límite: %+v", wfd)
 	}
-	if xbox.Protocol != 256 || xbox.Profiles != 3 || xbox.UserOwner != rafag || xbox.Package == "" || !xbox.storeApp() {
+	if xbox.Protocol != 256 || xbox.Profiles != 3 || xbox.UserOwner != ana || xbox.Package == "" || !xbox.storeApp() {
 		t.Errorf("XBOX es de una app de la Store: %+v", xbox)
 	}
 	if store.Package != "Microsoft.WindowsStore_8wekyb3d8bbwe" || !store.storeApp() {
 		t.Errorf("con PFN también es de la Store: %+v", store)
 	}
-	if ts.Local != "100.127.45.81,fd7a:115c:a1e0::bf01:2dbf" || ts.Remote != "" {
+	if ts.Local != "100.101.102.101,fd7a:115c:a1e0::1234" || ts.Remote != "" {
 		t.Errorf("Tailscale-In: %+v", ts)
 	}
 	if rdp.Service != "termservice" || rdp.Profiles != 6 {
@@ -531,12 +543,12 @@ func TestParseRegRule(t *testing.T) {
 	}{
 		{"SMB", Port{Proto: "tcp", Port: 445, Addresses: all, Process: "System"}, FirewallLimited, "la red local, Tailscale y Wi-Fi Direct"},
 		{"SSDP", Port{Proto: "udp", Port: 1900, Addresses: all, Process: "svchost.exe", Services: []string{"SSDPSRV"}}, FirewallLimited, "Tailscale y dispositivos UPnP"},
-		{"programa del usuario: XBOX no lo cubre, solo Tailscale-In", Port{Proto: "tcp", Port: 4530, Addresses: []string{"0.0.0.0"}, Process: "NinjaTrader.exe", UserSID: rafag}, FirewallLimited, "Tailscale"},
-		{"en la IP de la LAN no llega nada", Port{Proto: "tcp", Port: 4530, Addresses: []string{"192.168.1.131"}, Process: "NinjaTrader.exe", UserSID: rafag}, FirewallFiltered, ""},
+		{"programa del usuario: XBOX no lo cubre, solo Tailscale-In", Port{Proto: "tcp", Port: 4530, Addresses: []string{"0.0.0.0"}, Process: "Facturas.exe", UserSID: ana}, FirewallLimited, "Tailscale"},
+		{"en la IP de la LAN no llega nada", Port{Proto: "tcp", Port: 4530, Addresses: []string{"192.168.1.20"}, Process: "Facturas.exe", UserSID: ana}, FirewallFiltered, ""},
 		{"RDP", Port{Proto: "tcp", Port: 3389, Addresses: all, Process: "svchost.exe", Services: []string{"TermService"}}, FirewallOpen, ""},
-		{"WinRM con IPsec", Port{Proto: "tcp", Port: 5986, Addresses: []string{"192.168.1.131"}, Process: "System"}, FirewallLimited, "con IPsec"},
-		{"LLMNR bloqueado", Port{Proto: "udp", Port: 5355, Addresses: []string{"192.168.1.131"}, Process: "svchost.exe", Services: []string{"Dnscache"}}, FirewallFiltered, ""},
-		{"IP-HTTPS", Port{Proto: "tcp", Port: 443, Addresses: []string{"192.168.1.131"}, Process: "System"}, FirewallOpen, ""},
+		{"WinRM con IPsec", Port{Proto: "tcp", Port: 5986, Addresses: []string{"192.168.1.20"}, Process: "System"}, FirewallLimited, "con IPsec"},
+		{"LLMNR bloqueado", Port{Proto: "udp", Port: 5355, Addresses: []string{"192.168.1.20"}, Process: "svchost.exe", Services: []string{"Dnscache"}}, FirewallFiltered, ""},
+		{"IP-HTTPS", Port{Proto: "tcp", Port: 443, Addresses: []string{"192.168.1.20"}, Process: "System"}, FirewallOpen, ""},
 	}
 	for _, c := range cases {
 		a := fw.Evaluate(c.p)
@@ -614,18 +626,18 @@ func TestLabelsAndShortLists(t *testing.T) {
 // TestRealMachine reproduce el equipo de la prueba con v0.3.6: reglas como
 // las del registro y los puertos que mostró «adarve surface».
 func TestRealMachine(t *testing.T) {
-	const rafag = "S-1-5-21-1236394060-1900707475-1329702642-1001"
+	const ana = "S-1-5-21-1111111111-2222222222-3333333333-1001"
 	reg := map[string]string{
-		"RemoteDesktop-UserMode-In-TCP":                  `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=3389|App=%SystemRoot%\system32\svchost.exe|Svc=termservice|Name=Escritorio remoto - Modo usuario (TCP de entrada)|`,
-		"RemoteDesktop-UserMode-In-UDP":                  `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Private|LPort=3389|App=%SystemRoot%\system32\svchost.exe|Svc=termservice|Name=Escritorio remoto - Modo usuario (UDP de entrada)|`,
-		"FPS-NB_Name-In-UDP":                             `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Private|LPort=137|RA4=LocalSubnet|RA6=LocalSubnet|App=System|Name=Compartir archivos e impresoras (nombre NB de entrada)|`,
-		"FPS-NB_Session-In-TCP":                          `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=139|RA4=LocalSubnet|RA6=LocalSubnet|App=System|Name=Compartir archivos e impresoras (sesión NB de entrada)|`,
-		"WFDPRINT-DAFWSD-In-Active-UDP":                  `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|App=System|Name=Solo controlador de WFD (UDP de entrada)|TTK=WFDKmDriver|`,
-		"WFDPRINT-DAFWSD-In-Active-TCP":                  `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|App=System|Name=Solo controlador de WFD (TCP de entrada)|TTK=WFDKmDriver|`,
-		"NETDIS-UPnPHost-In-TCP-Teredo":                  `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App=System|Name=Detección de red de Teredo (UPnP de entrada)|Edge=TRUE|TTK=UPnP|`,
-		"{5C2A0BC4-0D38-4C6B-9C83-1A2B3C4D5E6F}":         `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Public|App=C:\Program Files\NinjaTrader 8\bin\NinjaTrader.exe|Name=NinjaTrader|`,
-		"TCP Query User{A1B2}C:\\autoclaw\\autoclaw.exe": `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App=C:\AutoClaw\AutoClaw.exe|Name=autoclaw.exe|`,
-		"XBOX-Store": `v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Domain|Profile=Private|Name=XBOX|LUOwn=` + rafag + `|AppPkgId=S-1-15-2-1|`,
+		"RemoteDesktop-UserMode-In-TCP":                `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=3389|App=%SystemRoot%\system32\svchost.exe|Svc=termservice|Name=Escritorio remoto - Modo usuario (TCP de entrada)|`,
+		"RemoteDesktop-UserMode-In-UDP":                `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Private|LPort=3389|App=%SystemRoot%\system32\svchost.exe|Svc=termservice|Name=Escritorio remoto - Modo usuario (UDP de entrada)|`,
+		"FPS-NB_Name-In-UDP":                           `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Private|LPort=137|RA4=LocalSubnet|RA6=LocalSubnet|App=System|Name=Compartir archivos e impresoras (nombre NB de entrada)|`,
+		"FPS-NB_Session-In-TCP":                        `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=139|RA4=LocalSubnet|RA6=LocalSubnet|App=System|Name=Compartir archivos e impresoras (sesión NB de entrada)|`,
+		"WFDPRINT-DAFWSD-In-Active-UDP":                `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=17|App=System|Name=Solo controlador de WFD (UDP de entrada)|TTK=WFDKmDriver|`,
+		"WFDPRINT-DAFWSD-In-Active-TCP":                `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|App=System|Name=Solo controlador de WFD (TCP de entrada)|TTK=WFDKmDriver|`,
+		"NETDIS-UPnPHost-In-TCP-Teredo":                `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App=System|Name=Detección de red de Teredo (UPnP de entrada)|Edge=TRUE|TTK=UPnP|`,
+		"{5C2A0BC4-0D38-4C6B-9C83-1A2B3C4D5E6F}":       `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Public|App=C:\Program Files\Facturas 8\bin\Facturas.exe|Name=Facturas|`,
+		"TCP Query User{A1B2}C:\\escaner\\escaner.exe": `v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App=C:\Escaner\Escaner.exe|Name=escaner.exe|`,
+		"XBOX-Store": `v2.33|Action=Allow|Active=TRUE|Dir=In|Profile=Domain|Profile=Private|Name=XBOX|LUOwn=` + ana + `|AppPkgId=S-1-15-2-1|`,
 	}
 	var rules []FirewallRule
 	for id, v := range reg {
@@ -642,7 +654,7 @@ func TestRealMachine(t *testing.T) {
 		{Name: "Privado", Bit: 2, Enabled: true, BlockInbound: true, Active: true},
 		{Name: "Público", Bit: 4, Enabled: true, BlockInbound: true, Active: true},
 	}}
-	lan := "192.168.1.131"
+	lan := "192.168.1.20"
 	inv := Inventory{Firewall: fw, Listeners: []Listener{
 		{Proto: "tcp", Address: "0.0.0.0", Port: 3389, Scope: ScopeNetwork, PID: 8704, Process: "svchost.exe", Services: []string{"TermService"}},
 		{Proto: "udp", Address: "0.0.0.0", Port: 3389, Scope: ScopeNetwork, PID: 8704, Process: "svchost.exe", Services: []string{"TermService"}},
@@ -650,9 +662,9 @@ func TestRealMachine(t *testing.T) {
 		{Proto: "udp", Address: lan, Port: 137, Scope: ScopeNetwork, PID: 4, Process: "System"},
 		{Proto: "udp", Address: lan, Port: 138, Scope: ScopeNetwork, PID: 4, Process: "System"},
 		{Proto: "tcp", Address: lan, Port: 139, Scope: ScopeNetwork, PID: 4, Process: "System"},
-		{Proto: "tcp", Address: "0.0.0.0", Port: 4530, Scope: ScopeNetwork, PID: 14132, Process: "NinjaTrader.exe", UserSID: rafag},
-		{Proto: "tcp", Address: "0.0.0.0", Port: 36973, Scope: ScopeNetwork, PID: 14132, Process: "NinjaTrader.exe", UserSID: rafag},
-		{Proto: "tcp", Address: "0.0.0.0", Port: 8766, Scope: ScopeNetwork, PID: 6864, Process: "AutoClaw.exe", UserSID: rafag},
+		{Proto: "tcp", Address: "0.0.0.0", Port: 4530, Scope: ScopeNetwork, PID: 14132, Process: "Facturas.exe", UserSID: ana},
+		{Proto: "tcp", Address: "0.0.0.0", Port: 36973, Scope: ScopeNetwork, PID: 14132, Process: "Facturas.exe", UserSID: ana},
+		{Proto: "tcp", Address: "0.0.0.0", Port: 8766, Scope: ScopeNetwork, PID: 6864, Process: "Escaner.exe", UserSID: ana},
 		{Proto: "tcp", Address: "0.0.0.0", Port: 7680, Scope: ScopeNetwork, Process: "svchost.exe", Services: []string{"DoSvc"}},
 	}}
 	rep := Analyze(inv, platform.Info{}, "test", time.Now())
@@ -685,19 +697,19 @@ func TestRealMachine(t *testing.T) {
 		}
 	}
 
-	// Programas abiertos a cualquiera: NinjaTrader y AutoClaw (el
+	// Programas abiertos a cualquiera: Facturas y Escaner (el
 	// optimizador de distribución es un servicio de Windows y no cuenta).
 	apps, ok := byID["SURF-APPS-OPEN"]
 	if !ok || apps.Severity != rule.SevLow || apps.Subject != "4530/tcp, 36973/tcp, 8766/tcp" {
 		t.Fatalf("programas abiertos: %+v", rep.Findings)
 	}
-	if want := "2 programas aceptan conexiones desde cualquier dirección: NinjaTrader.exe (4530/tcp, 36973/tcp) y AutoClaw.exe (8766/tcp)"; apps.Title != want {
+	if want := "2 programas aceptan conexiones desde cualquier dirección: Facturas.exe (4530/tcp, 36973/tcp) y Escaner.exe (8766/tcp)"; apps.Title != want {
 		t.Errorf("título:\n  %s\nquiero\n  %s", apps.Title, want)
 	}
-	if !strings.Contains(apps.Fix, `-Name '{5C2A0BC4-0D38-4C6B-9C83-1A2B3C4D5E6F}','TCP Query User{A1B2}C:\autoclaw\autoclaw.exe' -RemoteAddress LocalSubnet`) {
+	if !strings.Contains(apps.Fix, `-Name '{5C2A0BC4-0D38-4C6B-9C83-1A2B3C4D5E6F}','TCP Query User{A1B2}C:\escaner\escaner.exe' -RemoteAddress LocalSubnet`) {
 		t.Errorf("comando para limitar las reglas de los programas: %s", apps.Fix)
 	}
-	if !strings.Contains(apps.Detail, "«NinjaTrader» y «autoclaw.exe»") {
+	if !strings.Contains(apps.Detail, "«Facturas» y «escaner.exe»") {
 		t.Errorf("el detalle nombra las reglas: %s", apps.Detail)
 	}
 
@@ -749,6 +761,70 @@ func TestOpenFindingNamesAllRules(t *testing.T) {
 	}
 }
 
+// En un puerto UDP pueden escuchar varios programas a la vez, cada uno con su
+// regla: si solo se ve el primero, el hallazgo nombra una y las demás lo
+// dejan abierto. Los procesos de un mismo programa cuentan como uno.
+func TestSharedPort(t *testing.T) {
+	fw := &Firewall{Source: "registry", Profiles: []FirewallProfile{
+		{Name: "Privado", Bit: 2, Enabled: true, BlockInbound: true, Active: true},
+	}, Rules: []FirewallRule{
+		{ID: "{CHROME}", Name: "Chrome", Allow: true, Protocol: 17, LocalPorts: "5353", App: `C:\Chrome\chrome.exe`, Profiles: 2},
+		{ID: "{STEAM}", Name: "Steam", Allow: true, Protocol: 256, App: `C:\Steam\steamwebhelper.exe`, Profiles: 2},
+	}}
+	mdns := func(pid int, process, path string, services ...string) Listener {
+		return Listener{Proto: "udp", Address: "0.0.0.0", Port: 5353, Scope: ScopeNetwork, PID: pid, Process: process, Path: path, Services: services}
+	}
+	rep := Analyze(Inventory{Firewall: fw, Listeners: []Listener{
+		mdns(10, "chrome.exe", `C:\Chrome\chrome.exe`), mdns(10, "chrome.exe", `C:\Chrome\chrome.exe`), mdns(11, "chrome.exe", `C:\Chrome\chrome.exe`),
+		mdns(20, "steamwebhelper.exe", `C:\Steam\steamwebhelper.exe`), mdns(30, "svchost.exe", "", "Dnscache"), mdns(40, "", ""), mdns(41, "", ""),
+	}}, platform.Info{}, "test", time.Now())
+	var who []string
+	for _, p := range rep.Ports {
+		who = append(who, p.Process)
+	}
+	if got := strings.Join(who, ","); got != "chrome.exe,steamwebhelper.exe,svchost.exe,," || len(rep.Listeners) != 6 {
+		t.Errorf("programas %q, %d sockets", got, len(rep.Listeners))
+	}
+	if len(rep.Findings) != 1 || !reflect.DeepEqual(rep.Findings[0].FirewallRules, []string{"{CHROME}", "{STEAM}"}) {
+		t.Errorf("hallazgos: %+v", rep.Findings)
+	}
+}
+
+// Los permisos con los que nacen SYSVOL, NETLOGON y print$ hacen falta: no son
+// un hallazgo, y seguir el consejo de quitarlos rompería el dominio. En los
+// demás, el detalle habla de quien puede entrar y de lo que puede hacer.
+func TestShareFindings(t *testing.T) {
+	const everyone, users, admins = "S-1-1-0", "S-1-5-11", "S-1-5-32-544"
+	share := func(name, sid, right string) Share {
+		return Share{Kind: "smb", Name: name, Path: `C:\` + name, Access: []ShareAccess{{SID: admins, Right: "Full"}, {SID: sid, Right: right}}}
+	}
+	for _, c := range []struct {
+		role  string
+		share Share
+		want  string // gravedad y parte del detalle; vacío si no es un hallazgo
+	}{
+		{"dc", share("SYSVOL", everyone, "Read"), ""},
+		{"dc", share("SYSVOL", users, "Full"), ""},
+		{"dc", share("NETLOGON", everyone, "Read"), ""},
+		{"dc", share("SYSVOL", everyone, "Full"), "high cualquier cuenta, también la de invitado"},
+		{"dc", share("NETLOGON", users, "Change"), "high cualquier cuenta del equipo o de su dominio puede cambiar o borrar"},
+		{"server", share("NETLOGON", everyone, "Read"), "medium cualquier cuenta, también la de invitado"},
+		{"server", share("print$", everyone, "Read"), ""},
+		{"server", share("print$", everyone, "Full"), "high cualquier cuenta, también la de invitado"},
+		{"dc", share("Datos", users, "Read"), "medium cualquier cuenta del equipo o de su dominio puede leer lo que contiene."},
+		{"dc", share("Datos", "S-1-5-7", "Read"), "medium cualquiera que llegue por la red, sin cuenta ni contraseña, puede leer lo que contiene."},
+	} {
+		rep := Analyze(Inventory{Shares: []Share{c.share}}, platform.Info{Role: c.role}, "test", time.Now())
+		sev, text, _ := strings.Cut(c.want, " ")
+		switch {
+		case c.want == "" && len(rep.Findings) == 0:
+		case len(rep.Findings) == 1 && c.want != "" && string(rep.Findings[0].Severity) == sev && strings.Contains(rep.Findings[0].Detail, text):
+		default:
+			t.Errorf("%s en %s: %+v, quería %q", c.share.Name, c.role, rep.Findings, c.want)
+		}
+	}
+}
+
 func TestSSHOnWorkstation(t *testing.T) {
 	inv := Inventory{Listeners: []Listener{{Proto: "tcp", Address: "0.0.0.0", Port: 22, Scope: ScopeNetwork, Process: "sshd.exe", Services: []string{"sshd"}}}}
 	if rep := Analyze(inv, platform.Info{Role: "server"}, "test", time.Now()); len(rep.Findings) != 0 {
@@ -770,19 +846,19 @@ func TestGamingPC(t *testing.T) {
 	}, Rules: []FirewallRule{
 		{ID: "{STEAM}", Name: "Steam", Allow: true, Protocol: 256, App: `C:\Program Files (x86)\Steam\steam.exe`, Profiles: 6},
 		{ID: "{SUNSHINE}", Name: "Sunshine", Allow: true, Protocol: 256, App: `C:\Program Files\Sunshine\sunshine.exe`, Profiles: 6},
-		{ID: "UDP Query User{4916}C:\\hydra-python-rpc.exe", Name: "hydra-python-rpc.exe", Allow: true, Protocol: 17, App: `C:\hydra-python-rpc.exe`, Profiles: 4},
+		{ID: "UDP Query User{4916}C:\\biblioteca-rpc.exe", Name: "biblioteca-rpc.exe", Allow: true, Protocol: 17, App: `C:\biblioteca-rpc.exe`, Profiles: 4},
 		{ID: "SSDP-In", Name: "Detección de redes (SSDP de entrada)", Allow: true, Protocol: 17, LocalPorts: "1900", Service: "SSDPSRV", Remote: "LocalSubnet", Profiles: 6},
 		{ID: "{TS}", Name: "tailscaled", Allow: true, Protocol: 17, App: `C:\Program Files\Tailscale\tailscaled.exe`, Profiles: 6},
 	}}
-	lan := "192.168.1.131"
+	lan := "192.168.1.20"
 	inv := Inventory{Firewall: fw, Listeners: []Listener{
 		{Proto: "tcp", Address: "0.0.0.0", Port: 27036, Scope: ScopeNetwork, PID: 7900, Process: "steam.exe"},
 		{Proto: "udp", Address: "0.0.0.0", Port: 27036, Scope: ScopeNetwork, PID: 7900, Process: "steam.exe"},
 		{Proto: "tcp", Address: "0.0.0.0", Port: 47984, Scope: ScopeNetwork, PID: 9696, Process: "sunshine.exe"},
 		{Proto: "tcp", Address: "0.0.0.0", Port: 47990, Scope: ScopeNetwork, PID: 9696, Process: "sunshine.exe"},
 		{Proto: "tcp", Address: "0.0.0.0", Port: 48010, Scope: ScopeNetwork, PID: 9696, Process: "sunshine.exe"},
-		{Proto: "udp", Address: "100.127.45.81", Port: 1900, Scope: ScopeNetwork, PID: 15200, Process: "svchost.exe", Services: []string{"SSDPSRV"}},
-		{Proto: "udp", Address: lan, Port: 1900, Scope: ScopeNetwork, PID: 13976, Process: "hydra-python-rpc.exe"},
+		{Proto: "udp", Address: "100.101.102.101", Port: 1900, Scope: ScopeNetwork, PID: 15200, Process: "svchost.exe", Services: []string{"SSDPSRV"}},
+		{Proto: "udp", Address: lan, Port: 1900, Scope: ScopeNetwork, PID: 13976, Process: "biblioteca-rpc.exe"},
 		{Proto: "udp", Address: "0.0.0.0", Port: 41641, Scope: ScopeNetwork, PID: 7464, Process: "tailscaled.exe"},
 	}}
 	rep := Analyze(inv, platform.Info{Role: "workstation"}, "test", time.Now())
@@ -807,10 +883,10 @@ func TestGamingPC(t *testing.T) {
 		}
 	}
 
-	// SSDP: el servicio de Windows está limitado; lo abierto es de hydra y
+	// SSDP: el servicio de Windows está limitado; lo abierto es de biblioteca y
 	// la solución habla del programa.
 	ssdp := byID["SURF-PORT-1900"]
-	if !strings.HasPrefix(ssdp.Fix, "Lo deja abierto a cualquiera hydra-python-rpc.exe, no el servicio de Windows") ||
+	if !strings.HasPrefix(ssdp.Fix, "Lo deja abierto a cualquiera biblioteca-rpc.exe, no el servicio del sistema") ||
 		!strings.Contains(ssdp.Fix, "Sobre el servicio: Desactiva el servicio de detección SSDP") {
 		t.Errorf("solución de SSDP: %s", ssdp.Fix)
 	}
@@ -820,5 +896,70 @@ func TestGamingPC(t *testing.T) {
 	apps := byID["SURF-APPS-OPEN"]
 	if apps.Title != "steam.exe (27036/tcp, 27036/udp) acepta conexiones desde cualquier dirección" || apps.Subject != "27036/tcp, 27036/udp" {
 		t.Errorf("programas abiertos: %+v", apps)
+	}
+}
+
+// En Linux, la solución no puede mandar a un control ni a una directiva de
+// Windows.
+func TestLinuxFixes(t *testing.T) {
+	inv := Inventory{Listeners: []Listener{
+		{Proto: "udp", Address: "0.0.0.0", Port: 5355, Scope: ScopeNetwork, PID: 9, Process: "systemd-resolve"},
+		{Proto: "udp", Address: "0.0.0.0", Port: 137, Scope: ScopeNetwork, PID: 10, Process: "nmbd"},
+		{Proto: "tcp", Address: "0.0.0.0", Port: 3389, Scope: ScopeNetwork, PID: 11, Process: "xrdp"},
+	}}
+	fixes := func(goos string) map[string]string {
+		out := map[string]string{}
+		for _, f := range Analyze(inv, platform.Info{OS: goos, Role: "server"}, "test", time.Now()).Findings {
+			out[f.ID] = f.Fix
+		}
+		return out
+	}
+	linux, windows := fixes("linux"), fixes("windows")
+	for id, want := range map[string]string{"SURF-PORT-5355": "LLMNR=no", "SURF-NETBIOS": "smb.conf", "SURF-PORT-3389": "xrdp.ini"} {
+		if fix := linux[id]; !strings.Contains(fix, want) || strings.Contains(fix, "WIN-") {
+			t.Errorf("%s en Linux: %q", id, fix)
+		}
+		if fix := windows[id]; !strings.Contains(fix, "WIN-") {
+			t.Errorf("%s en Windows: %q", id, fix)
+		}
+	}
+}
+
+func TestSocketUnits(t *testing.T) {
+	got := parseSocketUnits(`Id=ssh.socket
+Triggers=ssh.service
+Listen=0.0.0.0:22 (Stream)
+Listen=[::]:22 (Stream)
+
+Id=telnet.socket
+Triggers=
+Listen=[::]:23 (Stream)
+
+Id=rpcbind.socket
+Triggers=rpcbind.service
+Listen=/run/rpcbind.sock (Stream)
+Listen=0.0.0.0:111 (Datagram)
+`)
+	want := map[string]string{"tcp/22": "ssh.service", "tcp/23": "telnet@0.service", "udp/111": "rpcbind.service"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("sockets: %v, quiero %v", got, want)
+	}
+	if got := parseExecStart("ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; ignore_errors=no }\n"); got != "/usr/sbin/sshd" {
+		t.Errorf("ExecStart: %q", got)
+	}
+	if got := parseExecStart(""); got != "" {
+		t.Errorf("sin ExecStart: %q", got)
+	}
+}
+
+// El DNS de WSL solo lo usa el propio equipo; una IP virtual en lo de un
+// servidor, no.
+func TestWSLLocal(t *testing.T) {
+	lo := []net.Addr{&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)}, &net.IPNet{IP: net.IPv4(10, 255, 255, 254), Mask: net.CIDRMask(32, 32)}}
+	if !wslLocal("6.6.87.2-microsoft-standard-WSL2\n", lo)["10.255.255.254"] {
+		t.Error("en WSL, la dirección de lo es local")
+	}
+	if got := wslLocal("6.8.0-90-generic\n", lo); len(got) != 0 {
+		t.Errorf("en un servidor, a una IP virtual en lo se llega desde la red: %v", got)
 	}
 }

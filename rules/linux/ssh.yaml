@@ -1,5 +1,7 @@
 # Servidor OpenSSH. Se evalúa la configuración EFECTIVA (sshd -T) cuando
-# Adarve se ejecuta como root; si no, se interpreta sshd_config.
+# Adarve se ejecuta como root; si no, se interpreta sshd_config. Un bloque
+# Match que afloja un control lo hace fallar si vale para cualquiera; si solo
+# es para algunos, el control queda para revisar a mano.
 id: LNX-SSH-001
 title: Prohibir el acceso de root por SSH
 description: PermitRootLogin debe ser "no".
@@ -21,8 +23,8 @@ check:
 remediation:
   summary: Añadir "PermitRootLogin no" en un fichero drop-in y recargar sshd.
   commands: |
-    echo 'PermitRootLogin no' > /etc/ssh/sshd_config.d/00-adarve.conf
-    sshd -t && systemctl reload ssh 2>/dev/null || systemctl reload sshd
+    echo 'PermitRootLogin no' >> /etc/ssh/sshd_config.d/00-adarve.conf
+    sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd; }
   breaking_risk: medium
   safety: remote-access
   actions:
@@ -126,7 +128,8 @@ check:
     - {label: HostbasedAuthentication, probe: sshd, key: hostbasedauthentication, op: eq, expected: "no", default: "no"}
 remediation:
   summary: Fijar "IgnoreRhosts yes" y "HostbasedAuthentication no".
-  breaking_risk: none
+  breaking_risk: high
+  safety: remote-access
   actions:
     - type: sshd.set
       key: IgnoreRhosts
@@ -134,6 +137,7 @@ remediation:
     - type: sshd.set
       key: HostbasedAuthentication
       value: 'no'
+impact: Si alguien entra con la confianza entre equipos (clústeres de cálculo, copias o tareas entre servidores), dejará de poder entrar. Dale antes una clave pública.
 ---
 id: LNX-SSH-006
 title: Tiempo de gracia de login reducido
@@ -186,7 +190,7 @@ remediation:
     - type: sshd.set
       key: Ciphers
       value: 'chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr'
-impact: Clientes SSH muy antiguos (equipos de red, appliances) podrían no conectar.
+impact: Clientes SSH muy antiguos (equipos de red, appliances) podrían no conectar. En RHEL y Fedora, sshd deja de seguir la política criptográfica del sistema (crypto-policies) en este punto.
 ---
 id: LNX-SSH-008
 title: Sin algoritmos MAC SSH débiles
@@ -214,6 +218,7 @@ remediation:
     - type: sshd.set
       key: MACs
       value: 'hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-512,hmac-sha2-256'
+impact: En RHEL y Fedora, sshd deja de seguir la política criptográfica del sistema (crypto-policies) en este punto.
 ---
 id: LNX-SSH-009
 title: Sin intercambio de claves SSH débil
@@ -243,6 +248,7 @@ remediation:
     - type: sshd.set
       key: KexAlgorithms
       value: '-diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1'
+impact: En RHEL y Fedora, sshd deja de seguir la política criptográfica del sistema (crypto-policies) en este punto.
 ---
 id: LNX-SSH-010
 title: Permisos de sshd_config
@@ -272,9 +278,9 @@ remediation:
       group: root
 ---
 id: LNX-SSH-011
-title: Tiempo de inactividad de sesiones SSH
-description: ClientAliveInterval debe estar configurado (mayor que 0) para cerrar sesiones abandonadas.
-rationale: Las sesiones abiertas sin vigilancia pueden ser aprovechadas por terceros.
+title: Cerrar las sesiones SSH de clientes que no responden
+description: ClientAliveInterval debe estar entre 1 y 900 segundos, para que el servidor corte la conexión de un cliente que ha dejado de responder.
+rationale: La sesión de un equipo que se apagó o perdió la red puede seguir abierta durante horas. No es un límite de inactividad, porque un cliente que responde la mantiene aunque nadie la use. Para eso están ChannelTimeout y UnusedConnectionTimeout (OpenSSH 9.2 o posterior) o TMOUT en la shell.
 category: SSH
 severity: low
 platforms: [linux]
@@ -323,8 +329,8 @@ impact: Las cuentas que no estén en la lista perderán el acceso SSH; verifica 
 ---
 id: LNX-SSH-013
 title: Solo autenticación por clave en SSH
-description: PasswordAuthentication debe ser "no".
-rationale: Elimina por completo los ataques de fuerza bruta y relleno de credenciales contra SSH.
+description: Nadie debe poder entrar solo con una contraseña, ni con PasswordAuthentication ni con el método interactivo de PAM (KbdInteractiveAuthentication).
+rationale: Elimina por completo los ataques de fuerza bruta y relleno de credenciales contra SSH. Con PasswordAuthentication a "no", PAM sigue pidiendo la contraseña si KbdInteractiveAuthentication está activo, que es su valor por defecto.
 category: SSH
 severity: high
 platforms: [linux]
@@ -334,17 +340,25 @@ references:
   mitre_mitigations: [M1032]
   mitre_techniques: [T1110]
 check:
-  probe: sshd
-  key: passwordauthentication
-  op: eq
-  expected: "no"
-  default: "yes"
+  any:
+    - all:
+        - {label: PasswordAuthentication, probe: sshd, key: passwordauthentication, op: eq, expected: "no", default: "yes"}
+        - any:
+            - {label: KbdInteractiveAuthentication, probe: sshd, key: kbdinteractiveauthentication, op: eq, expected: "no", default: "yes"}
+            - {label: UsePAM, probe: sshd, key: usepam, op: eq, expected: "no", default: "no"}
+    # Clave pública y, además, contraseña o código: también vale.
+    - {label: AuthenticationMethods siempre exige la clave, probe: sshd, key: authenticationmethods, op: regex, expected: '^\S*publickey\S*( \S*publickey\S*)*$'}
 remediation:
-  summary: Desplegar claves públicas a los usuarios y fijar "PasswordAuthentication no".
+  summary: Desplegar claves públicas a los usuarios y fijar "PasswordAuthentication no" y "KbdInteractiveAuthentication no".
   breaking_risk: high
   safety: remote-access
   actions:
     - type: sshd.set
       key: PasswordAuthentication
       value: 'no'
-impact: Los usuarios sin clave pública configurada no podrán entrar.
+    # El nombre antiguo de KbdInteractiveAuthentication: vale en todas las
+    # versiones, y antes de OpenSSH 8.7 es el único que lo desactiva.
+    - type: sshd.set
+      key: ChallengeResponseAuthentication
+      value: 'no'
+impact: Los usuarios sin clave pública configurada no podrán entrar. Tampoco quien use un segundo factor por PAM (TOTP); para conservarlo, exige la clave y el código con AuthenticationMethods publickey,keyboard-interactive.

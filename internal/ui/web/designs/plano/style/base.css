@@ -1,0 +1,24 @@
+*, *::before, *::after { box-sizing: border-box; }
+html { font: 400 var(--t-body)/20px var(--font); color: var(--ink); background: var(--ground); -webkit-text-size-adjust: 100%; font-variant-numeric: lining-nums tabular-nums; }
+body { margin: 0; min-height: 100vh; overflow-x: clip; }
+h1, h2, h3, h4, p, ul, ol, dl, dd, dt, figure, pre, fieldset, legend { margin: 0; padding: 0; border: 0; }
+ul, ol { list-style: none; }
+h1 { font-size: var(--t-title); line-height: 28px; font-weight: 600; letter-spacing: -.01em; text-wrap: balance; }
+h2 { font-size: var(--t-part); line-height: 24px; font-weight: 600; }
+h3, h4 { font-size: var(--t-body); line-height: 20px; font-weight: 600; }
+h1:focus, h2:focus { outline: none; }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+button, input, select, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+::selection { background: var(--ink); color: var(--sheet); }
+code, pre, .value { font-family: var(--mono); font-size: 13px; }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.icon { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: miter; stroke-linecap: butt; }
+.note { color: var(--ink-3); font-size: var(--t-note); }
+.num { text-align: right; }
+.id { color: var(--ink-3); font-size: var(--t-small); white-space: nowrap; }
+.whole { white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-delay: 0s !important; transition-duration: .01ms !important; transition-delay: 0s !important; }
+}

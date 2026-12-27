@@ -44,9 +44,8 @@ func Console(w io.Writer, rep *engine.Report, o ConsoleOptions) {
 		desc = append(desc, "build "+host.Build)
 	}
 	desc = append(desc, host.Arch)
-	fmt.Fprintf(w, "  %s %s %s\n", s.Dim(pad("Equipo", 9)), s.Bold(host.Hostname), s.Dim("· "+strings.Join(desc, " · ")))
-	role := map[string]string{"workstation": "estación de trabajo", "server": "servidor", "dc": "controlador de dominio"}[host.Role]
-	if role != "" {
+	fmt.Fprintf(w, "  %s "+Hang+"%s %s\n", s.Dim(pad("Equipo", 9)), s.Bold(host.Hostname), s.Dim("· "+strings.Join(desc, " · ")))
+	if role := RoleLabel(host.Role); role != "" {
 		extra := role
 		if host.DomainJoined {
 			extra += " · dominio " + host.Domain
@@ -54,12 +53,12 @@ func Console(w io.Writer, rep *engine.Report, o ConsoleOptions) {
 		if host.Container {
 			extra += " · contenedor"
 		}
-		fmt.Fprintf(w, "  %s %s\n", s.Dim(pad("Rol", 9)), extra)
+		fmt.Fprintf(w, "  %s "+Hang+"%s\n", s.Dim(pad("Rol", 9)), extra)
 	}
 	if rep.Profile != nil {
-		fmt.Fprintf(w, "  %s %s %s\n", s.Dim(pad("Perfil", 9)), rep.Profile.Name, s.Dim("("+rep.Profile.ID+")"))
+		fmt.Fprintf(w, "  %s "+Hang+"%s %s%s\n", s.Dim(pad("Perfil", 9)), rep.Profile.Name, s.Dim("("+rep.Profile.ID+")"), s.Yellow(part(rep)))
 	}
-	fmt.Fprintf(w, "  %s %d controles en %s %s\n", s.Dim(pad("Escaneo", 9)), rep.Score.Total,
+	fmt.Fprintf(w, "  %s "+Hang+"%d controles en %s %s\n", s.Dim(pad("Escaneo", 9)), rep.Score.Total,
 		fmtDuration(time.Duration(rep.DurationMs)*time.Millisecond), s.Dim("· "+rep.FinishedAt.Local().Format("2006-01-02 15:04")))
 
 	sc := rep.Score
@@ -102,12 +101,12 @@ func Console(w io.Writer, rep *engine.Report, o ConsoleOptions) {
 		partial = s.Dim(" (parcial: hay errores)")
 	}
 	if sc.Scored {
-		fmt.Fprintf(w, "  %s  %s %s  %s%s\n", s.Bold("POSTURA"), gradeColor(s.Bold(fmt.Sprintf("%3d/100", sc.Value))),
+		fmt.Fprintf(w, "  %s  "+Hang+"%s %s  %s%s\n", s.Bold("POSTURA"), gradeColor(s.Bold(fmt.Sprintf("%3d/100", sc.Value))),
 			gradeColor(s.Bold(sc.Grade)), bar(s, sc.Value, 36), partial)
 	} else {
 		// Ningún control evaluado (todo sin privilegios, con error o no
 		// aplicable): un 0/100 sería engañoso.
-		fmt.Fprintf(w, "  %s    %s  %s\n", s.Bold("POSTURA"), s.Yellow(s.Bold("—")),
+		fmt.Fprintf(w, "  %s    "+Hang+"%s  %s\n", s.Bold("POSTURA"), s.Yellow(s.Bold("—")),
 			s.Yellow("sin evaluar: ningún control se ha podido evaluar"))
 	}
 	counts := []string{
@@ -127,7 +126,10 @@ func Console(w io.Writer, rep *engine.Report, o ConsoleOptions) {
 		counts = append(counts, s.Cyan(fmt.Sprintf("? %d para revisar a mano", sc.Manual)))
 	}
 	counts = append(counts, s.Dim(fmt.Sprintf(Sym("○")+" %d no aplican", sc.NA)))
-	fmt.Fprintf(w, "           %s\n", strings.Join(counts, "   "))
+	for i := range counts {
+		counts[i] = Together(counts[i])
+	}
+	fmt.Fprintf(w, "           "+Hang+"%s\n", strings.Join(counts, "   "))
 	scanChanges(w, rep, s)
 
 	// Severidad
@@ -192,17 +194,17 @@ func Console(w io.Writer, rep *engine.Report, o ConsoleOptions) {
 		fmt.Fprintf(w, "  %s %s\n", s.Bold(g.title), s.Dim(fmt.Sprintf("(%d)", len(rs))))
 		fmt.Fprintln(w, "  "+line)
 		for _, r := range rs {
-			sev := sevColor(s, r.Rule.Severity)(pad(SeverityLabel(r.Rule.Severity), 8))
-			fmt.Fprintf(w, "  %s %s %s %s\n", g.icon(g.mark), sev, s.Cyan(pad(r.Rule.ID, 13)), r.Rule.Title)
+			sev := s.Severity(r.Rule.Severity)
+			fmt.Fprintf(w, "  %s %s %s "+Hang+"%s\n", g.icon(g.mark), sev, s.Cyan(pad(r.Rule.ID, 13)), r.Rule.Title)
 			detail := detailLine(r.Eval)
 			if detail != "" && g.status != engine.Pass && g.status != engine.Skipped {
-				fmt.Fprintf(w, "  %s %s\n", strings.Repeat(" ", 24), s.Dim(detail))
+				fmt.Fprintf(w, "  %s "+Hang+"%s\n", strings.Repeat(" ", 24), s.Dim(detail))
 			}
 			if x := r.Exception; x != nil {
 				if x.Expired {
-					fmt.Fprintf(w, "  %s %s\n", strings.Repeat(" ", 24), s.Yellow("excepción caducada el "+x.Expires+": "+truncate(x.Reason, 60)))
+					fmt.Fprintf(w, "  %s "+Hang+"%s\n", strings.Repeat(" ", 24), s.Yellow("excepción caducada el "+x.Expires+": "+truncate(x.Reason, 60)))
 				} else {
-					fmt.Fprintf(w, "  %s %s\n", strings.Repeat(" ", 24), s.Dim(fmt.Sprintf("excepción hasta el %s · %s · %s", x.Expires, x.Owner, truncate(x.Reason, 60))))
+					fmt.Fprintf(w, "  %s "+Hang+"%s\n", strings.Repeat(" ", 24), s.Dim(fmt.Sprintf("excepción hasta el %s · %s · %s", x.Expires, x.Owner, truncate(x.Reason, 60))))
 				}
 			}
 		}
@@ -269,6 +271,19 @@ func detailLine(ev engine.Eval) string {
 	return strings.Join(parts, " ")
 }
 
+// part dice, en una ronda de solo una parte del perfil, de cuántos controles es.
+func part(rep *engine.Report) string {
+	if !rep.Filtered {
+		return ""
+	}
+	return " · solo " + plural(len(rep.Results), "control", "controles")
+}
+
+// RoleLabel es el rol del equipo, en español.
+func RoleLabel(role string) string {
+	return map[string]string{"workstation": "estación de trabajo", "server": "servidor", "dc": "controlador de dominio"}[role]
+}
+
 // RiskLabel traduce el riesgo de rotura de una remediación.
 func RiskLabel(r string) string {
 	if l, ok := map[string]string{"none": "ninguno", "low": "bajo", "medium": "medio", "high": "alto"}[r]; ok {
@@ -311,6 +326,11 @@ func scoreColor(s Style, v int) func(string) string {
 	return s.Red
 }
 
+// Severity es la severidad con su color, en ocho columnas.
+func (s Style) Severity(sev rule.Severity) string {
+	return sevColor(s, sev)(pad(SeverityLabel(sev), 8))
+}
+
 func sevColor(s Style, sev rule.Severity) func(string) string {
 	switch sev {
 	case rule.SevCritical:
@@ -329,7 +349,7 @@ func fmtDuration(d time.Duration) string {
 	if d < time.Second {
 		return fmt.Sprintf("%d ms", d.Milliseconds())
 	}
-	return fmt.Sprintf("%.1f s", d.Seconds())
+	return strings.Replace(fmt.Sprintf("%.1f s", d.Seconds()), ".", ",", 1)
 }
 
 func truncate(s string, n int) string {
@@ -355,13 +375,12 @@ func scanChanges(w io.Writer, rep *engine.Report, s Style) {
 	}
 	fmt.Fprintln(w)
 	delta := ""
-	if rep.Score.Value != ch.ScoreBefore {
+	if n, ok := rep.ScoreChange(); ok && n != 0 {
 		delta = fmt.Sprintf(" · postura %d → %d", ch.ScoreBefore, rep.Score.Value)
 	}
-	fmt.Fprintf(w, "  %s %s\n", s.Bold("CAMBIOS DESDE EL "+since),
-		s.Dim(fmt.Sprintf("(%s, %s)%s", plural(len(ch.Regressions), "empeorado", "empeorados"), plural(len(ch.Fixed), "corregido", "corregidos"), delta)))
+	fmt.Fprintf(w, "  %s%s\n", s.Bold("CAMBIOS DESDE EL "+since), s.Dim(delta))
 	for _, c := range ch.Regressions {
-		fmt.Fprintf(w, "  %s %s %s %s %s\n", s.Red(Sym("✗")), sevColor(s, c.Severity)(pad(SeverityLabel(c.Severity), 8)),
+		fmt.Fprintf(w, "  %s %s %s "+Hang+"%s %s\n", s.Red(Sym("✗")), s.Severity(c.Severity),
 			s.Cyan(pad(c.ID, 13)), c.Title, s.Dim("(antes superado)"))
 	}
 	for i, c := range ch.Fixed {
@@ -369,6 +388,6 @@ func scanChanges(w io.Writer, rep *engine.Report, s Style) {
 			fmt.Fprintf(w, "  %s\n", s.Dim(fmt.Sprintf("  y %d corregidos más", len(ch.Fixed)-8)))
 			break
 		}
-		fmt.Fprintf(w, "  %s %s %s %s\n", s.Green(Sym("✓")), s.Dim(pad("corregido", 8)), s.Cyan(pad(c.ID, 13)), c.Title)
+		fmt.Fprintf(w, "  %s %s %s "+Hang+"%s\n", s.Green(Sym("✓")), s.Dim(pad("corregido", 8)), s.Cyan(pad(c.ID, 13)), c.Title)
 	}
 }

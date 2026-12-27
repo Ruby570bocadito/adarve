@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ const (
 	OutcomeNotEffective = "not-effective" // aplicado pero el control sigue fallando: revertido
 	OutcomeReverted     = "reverted"      // revertido (acceso remoto no confirmado)
 	OutcomeNothing      = "nothing"       // al aplicar ya no había nada que cambiar
+	OutcomeInterrupted  = "interrupted"   // sin empezar: se interrumpió antes (Ctrl+C)
 )
 
 // Step es una acción del plan con su estado previo.
@@ -63,6 +65,7 @@ type Options struct {
 	IncludeRemote bool // incluir cambios que afectan al acceso remoto
 	ForceLocal    bool // aplicar aunque el valor lo gestione una GPO de dominio
 	DomainJoined  bool
+	HostTags      []string // etiquetas del equipo, para el when de las acciones
 }
 
 // BuildPlan clasifica los controles fallidos y captura el estado previo de
@@ -76,8 +79,11 @@ func BuildPlan(ctx context.Context, results []engine.Result, o Options) []*Item 
 		r := res.Rule
 		it := &Item{Rule: r, Eval: res}
 		items = append(items, it)
-		acts := r.Remediation.Actions
+		acts, unmet := actionsFor(r.Remediation.Actions, o.HostTags)
 		switch {
+		case len(acts) == 0 && unmet != "":
+			it.Status, it.Reason = ItemManual, "sin acción automática para este equipo ("+unmet+"): sigue la remediación manual"
+			continue
 		case len(acts) == 0:
 			it.Status, it.Reason = ItemManual, "sin acción automática: sigue la remediación manual"
 			continue
@@ -92,9 +98,24 @@ func BuildPlan(ctx context.Context, results []engine.Result, o Options) []*Item 
 			it.Status, it.Reason = ItemGPO, "equipo unido a dominio y valor de directiva: corrígelo en la GPO (o usa --force-local)"
 			continue
 		}
-		planSteps(ctx, it)
+		planSteps(ctx, it, acts)
 	}
 	return items
+}
+
+// actionsFor deja las acciones cuyo when cumple el equipo; si no queda
+// ninguna, unmet dice por qué. Se devuelven sin when: ya se ha decidido, y
+// así el manifiesto del cambio solo lleva los parámetros de la acción.
+func actionsFor(all []rule.Action, hostTags []string) (acts []rule.Action, unmet string) {
+	for _, a := range all {
+		if tag := rule.Unmet(a.When, hostTags); tag != "" {
+			unmet = rule.UnmetReason(tag)
+			continue
+		}
+		a.When = nil
+		acts = append(acts, a)
+	}
+	return acts, unmet
 }
 
 // PlanRule prepara un elemento con las acciones de una regla que no sale de
@@ -102,12 +123,11 @@ func BuildPlan(ctx context.Context, results []engine.Result, o Options) []*Item 
 // estado previo de cada acción (solo lectura).
 func PlanRule(ctx context.Context, r *rule.Rule) *Item {
 	it := &Item{Rule: r}
-	planSteps(ctx, it)
+	planSteps(ctx, it, r.Remediation.Actions)
 	return it
 }
 
-func planSteps(ctx context.Context, it *Item) {
-	acts := it.Rule.Remediation.Actions
+func planSteps(ctx context.Context, it *Item, acts []rule.Action) {
 	it.Status = ItemPlanned
 	skipped := 0
 	for _, a := range acts {
@@ -134,18 +154,34 @@ func planSteps(ctx context.Context, it *Item) {
 
 var riskNames = map[string]string{"none": "ninguno", "low": "bajo", "medium": "medio", "high": "alto"}
 
+// securityOptions son los valores fuera de ...\Policies\... que una GPO fija
+// desde «Opciones de seguridad» en la clave del propio servicio (en HKLM).
+var securityOptions = []string{
+	`SYSTEM\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse`,
+	`SYSTEM\CurrentControlSet\Control\Lsa\LmCompatibilityLevel`,
+	`SYSTEM\CurrentControlSet\Control\Lsa\NoLMHash`,
+	`SYSTEM\CurrentControlSet\Control\Lsa\RestrictAnonymous`,
+	`SYSTEM\CurrentControlSet\Control\Lsa\RestrictAnonymousSAM`,
+	`SYSTEM\CurrentControlSet\Control\Lsa\SCENoApplyLegacyAuditPolicy`,
+	`SYSTEM\CurrentControlSet\Services\NTDS\Parameters\LDAPServerIntegrity`,
+	`SYSTEM\CurrentControlSet\Services\NTDS\Parameters\LdapEnforceChannelBinding`,
+	`SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\CachedLogonsCount`,
+}
+
 // managedByPolicy detecta valores de directiva que una GPO de dominio
-// volvería a sobrescribir: claves ...\Policies\..., la directiva de
-// seguridad (las directivas de cuentas del dominio se aplican también a las
-// cuentas locales de los equipos miembro y de los DC) y la directiva de
-// auditoría avanzada.
+// volvería a sobrescribir: claves ...\Policies\..., opciones de seguridad, la
+// directiva de seguridad (las directivas de cuentas del dominio se aplican
+// también a las cuentas locales de los equipos miembro y de los DC) y la
+// directiva de auditoría avanzada.
 func managedByPolicy(acts []rule.Action) bool {
 	for _, a := range acts {
 		switch a.Type {
 		case "secpol.set", "auditpol.set":
 			return true
 		case "registry.set":
-			if strings.Contains(strings.ToLower(fmt.Sprint(a.Params["path"])), `\policies\`) {
+			_, value, _ := strings.Cut(fmt.Sprintf(`%v\%v`, a.Params["path"], a.Params["name"]), `\`)
+			if strings.Contains(strings.ToLower(value), `\policies\`) ||
+				slices.ContainsFunc(securityOptions, func(o string) bool { return strings.EqualFold(o, value) }) {
 				return true
 			}
 		}
@@ -187,7 +223,10 @@ func (x *Executor) emit(kind string, it *Item, err error) {
 // solo para los tests.
 var DeadmanMargin = 15 * time.Second
 
-// Execute aplica los elementos planificados y devuelve el manifiesto.
+// Execute aplica los elementos planificados y devuelve el manifiesto. Si se
+// cancela ctx (Ctrl+C), el control que está en marcha termina, o se deshace si
+// falla, y no se empieza ninguno más. El acceso remoto sin confirmar se
+// deshace.
 func (x *Executor) Execute(ctx context.Context, m *Manifest, items []*Item) (*Manifest, error) {
 	var normal, remote []*Item
 	for _, it := range items {
@@ -207,8 +246,28 @@ func (x *Executor) Execute(ctx context.Context, m *Manifest, items []*Item) (*Ma
 	if err := m.Save(); err != nil {
 		return nil, fmt.Errorf("no se pudo crear la instantánea: %w", err)
 	}
+	// Si al deshacer no se fuera a dar por buena, no habría vuelta atrás
+	// (tampoco la del dead-man switch): mejor no empezar.
+	if err := m.store.trusted(m.dir()); err != nil {
+		return nil, err
+	}
+	work := context.WithoutCancel(ctx)
+	apply := func(it *Item, remote bool) {
+		if ctx.Err() != nil {
+			it.Outcome, it.Message = OutcomeInterrupted, "sin empezar: se interrumpió antes"
+			return
+		}
+		x.applyItem(work, m, it, remote)
+	}
 	for _, it := range normal {
-		x.applyItem(ctx, m, it, false)
+		apply(it, false)
+	}
+	remoteEntry := func(e *Entry) bool { return e.RemoteAccess }
+	if ctx.Err() != nil {
+		for _, it := range remote {
+			apply(it, true)
+		}
+		remote = nil // sin nada que aplicar, tampoco se arma el dead-man switch
 	}
 
 	if len(remote) > 0 {
@@ -224,24 +283,32 @@ func (x *Executor) Execute(ctx context.Context, m *Manifest, items []*Item) (*Ma
 				// Sin red de seguridad no se tocan los accesos remotos.
 				for _, it := range remote {
 					it.Outcome, it.Message = OutcomeFailed, "no se pudo armar el dead-man switch: "+err.Error()
+					x.emit("failed", it, err)
 				}
 				remote = nil
 			}
 		}
 		applied := false
 		for _, it := range remote {
-			x.applyItem(ctx, m, it, true)
+			apply(it, true)
 			applied = applied || it.Outcome == OutcomeVerified
 		}
 		confirmed := true
-		if applied && x.ConfirmRemote != nil {
+		switch {
+		case x.ConfirmRemote == nil:
+		case applied:
 			// La confirmación termina DeadmanMargin antes del plazo del dead-man
 			// switch, se haya tardado lo que se haya tardado en aplicar.
 			wait := x.DeadmanTimeout - DeadmanMargin
 			if deadman {
 				wait = time.Until(deadline) - DeadmanMargin
 			}
-			confirmed = wait > 0 && x.ConfirmRemote(wait)
+			confirmed = wait > 0 && ctx.Err() == nil && x.ConfirmRemote(wait)
+		default:
+			// No quedó ninguno en pie, así que no hay nada que confirmar. Pero
+			// si alguno no se pudo deshacer, el acceso remoto sigue cambiado: no
+			// se da por bueno ni se desarma el dead-man switch.
+			confirmed = m.pending(remoteEntry) == 0
 		}
 		if err := m.withLock(func() error {
 			// El dead-man switch pudo actuar ya: entonces no se confirma nada.
@@ -258,27 +325,37 @@ func (x *Executor) Execute(ctx context.Context, m *Manifest, items []*Item) (*Ma
 				x.emit("remote-confirmed", nil, nil)
 			}
 		} else {
-			x.rollbackFiltered(ctx, m, func(e *Entry) bool { return e.RemoteAccess })
+			rerr := x.rollbackFiltered(ctx, m, remoteEntry)
 			msg := "acceso remoto no confirmado a tiempo"
-			if m.DeadmanFired {
+			switch {
+			case m.DeadmanFired:
 				msg = "el dead-man switch revirtió el cambio antes de la confirmación"
+			case ctx.Err() != nil:
+				msg = "acceso remoto sin confirmar: se interrumpió la espera"
 			}
 			for _, it := range remote {
-				if it.Outcome == OutcomeVerified {
-					it.Outcome, it.Message = OutcomeReverted, msg
+				if it.Outcome != OutcomeVerified {
+					continue
 				}
+				if m.pending(func(e *Entry) bool { return e.RemoteAccess && e.RuleID == it.Rule.ID }) > 0 {
+					// No se dice "revertido" si no lo está: el dead-man switch
+					// sigue armado y lo reintenta, y adarve rollback también.
+					it.Outcome, it.Message = OutcomeFailed, msg+"; NO se pudo deshacer del todo: el dead-man switch lo reintentará (o usa adarve rollback "+m.ID+")"
+					continue
+				}
+				it.Outcome, it.Message = OutcomeReverted, msg
 			}
-			x.emit("remote-reverted", nil, nil)
+			x.emit("remote-reverted", nil, rerr)
 		}
 		// Confirmado o deshecho: el dead-man switch ya no hace falta. Si algo
 		// no se pudo deshacer, sigue armado y lo reintenta al vencer el plazo
 		// (o en el siguiente arranque).
-		if deadman && x.DisarmDeadman != nil && (m.Confirmed || m.pending(func(e *Entry) bool { return e.RemoteAccess }) == 0) {
+		if deadman && x.DisarmDeadman != nil && (m.Confirmed || m.pending(remoteEntry) == 0) {
 			x.DisarmDeadman(m.ID)
 		}
 	}
 
-	verified, failed := 0, 0
+	verified, failed, left := 0, 0, 0
 	m.Rules = m.Rules[:0]
 	for _, it := range items {
 		if it.Status != ItemPlanned {
@@ -292,6 +369,8 @@ func (x *Executor) Execute(ctx context.Context, m *Manifest, items []*Item) (*Ma
 				m.RebootRequired = true
 			}
 		case OutcomeNothing:
+		case OutcomeInterrupted:
+			left++
 		default:
 			failed++
 		}
@@ -301,7 +380,7 @@ func (x *Executor) Execute(ctx context.Context, m *Manifest, items []*Item) (*Ma
 		m.Status = StatusNothing
 	case verified == 0:
 		m.Status = StatusFailed
-	case failed > 0:
+	case failed > 0 || left > 0:
 		m.Status = StatusPartial
 	default:
 		m.Status = StatusApplied
@@ -360,7 +439,13 @@ func (x *Executor) applyItem(ctx context.Context, m *Manifest, it *Item, remote 
 		}
 		e.Applied = true
 		done = append(done, e)
-		_ = m.saveMerged()
+		// La entrada (con Attempted y el estado previo) ya está en disco desde
+		// antes de aplicar, y rollback no depende de Applied: si este guardado
+		// falla, deshacer sigue siendo posible. Se avisa en changes.log, y el
+		// siguiente paso no se aplicará porque su registro previo fallaría.
+		if err := m.saveMerged(); err != nil {
+			m.store.Log(m.ID, it.Rule.ID, "save-failed", err.Error())
+		}
 	}
 	if len(done) == 0 {
 		it.Outcome, it.Message = OutcomeNothing, "no había nada que cambiar"
@@ -416,28 +501,19 @@ func (x *Executor) revert(ctx context.Context, m *Manifest, entries []*Entry) er
 // rollbackFiltered revierte el acceso remoto no confirmado. Si no se puede
 // tomar el bloqueo del cambio, revierte igualmente: dejar el acceso remoto
 // cambiado y sin confirmar es peor que competir con el dead-man switch (las
-// restauraciones son idempotentes).
-func (x *Executor) rollbackFiltered(ctx context.Context, m *Manifest, filter func(*Entry) bool) {
-	_ = rollback(ctx, m, filter, true)
+// restauraciones son idempotentes). Devuelve los errores para que quien
+// llama no anuncie como deshecho lo que no lo está.
+func (x *Executor) rollbackFiltered(ctx context.Context, m *Manifest, filter func(*Entry) bool) error {
+	return rollback(ctx, m, filter, true)
 }
 
 func restoreEntry(ctx context.Context, e *Entry) error {
 	if e.RolledBack {
 		return nil
 	}
-	rem, ok := Get(e.Action.Type)
-	if !ok {
-		return fmt.Errorf("la acción %s no está disponible en esta plataforma", e.Action.Type)
-	}
-	// El manifiesto se lee de disco: se revalidan la acción (como si fuera
-	// una regla) y el estado previo que se va a escribir.
-	if _, known := Specs[e.Action.Type]; known {
-		if err := ValidateAction(e.Action); err != nil {
-			return fmt.Errorf("acción inválida en el manifiesto: %w", err)
-		}
-		if err := ValidateBefore(e.Action, e.Before); err != nil {
-			return fmt.Errorf("estado previo inválido en el manifiesto: %w", err)
-		}
+	rem, err := e.remediator()
+	if err != nil {
+		return err
 	}
 	if err := rem.Restore(ctx, probes.Params(e.Action.Params), e.Before); err != nil {
 		e.Error = strings.TrimSpace(e.Error + " · rollback: " + err.Error())
@@ -456,6 +532,10 @@ func Rollback(ctx context.Context, m *Manifest, filter func(*Entry) bool) error 
 }
 
 func rollback(ctx context.Context, m *Manifest, filter func(*Entry) bool, bestEffort bool) error {
+	// Deshacer no se interrumpe: con el contexto cancelado (Ctrl+C) fallarían
+	// las órdenes que recargan un servicio o restauran un valor, y el equipo
+	// quedaría cambiado.
+	ctx = context.WithoutCancel(ctx)
 	var errs []error
 	lock := m.withLock
 	if bestEffort {

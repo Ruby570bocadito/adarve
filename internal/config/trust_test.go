@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -63,5 +64,61 @@ func TestTrustProblems(t *testing.T) {
 	}
 	if _, err := os.Stat(dst); err != nil {
 		t.Error(err)
+	}
+}
+
+// Una regla propia puede llevar cambios que harden aplica con privilegios: si
+// otro usuario puede cambiar la carpeta, no se puede usar.
+func TestCheckRuleDir(t *testing.T) {
+	mine := t.TempDir()
+	if err := os.WriteFile(filepath.Join(mine, "regla.yaml"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRuleDir(mine); err == nil {
+		t.Error("una carpeta temporal la puede cambiar cualquier usuario")
+	}
+	// No /etc/skel: en las máquinas de GitHub enlaza a carpetas con permiso para todos.
+	sys := "/etc/pam.d"
+	if runtime.GOOS == "windows" {
+		sys = filepath.Join(os.Getenv("SystemRoot"), "System32", "drivers", "etc")
+	}
+	if _, err := os.Stat(sys); err != nil {
+		t.Skipf("sin %s", sys)
+	}
+	if err := CheckRuleDir(sys); err != nil {
+		t.Errorf("%s solo lo cambia un administrador: %v", sys, err)
+	}
+}
+
+// Quien pueda escribir en la carpeta de datos puede dejar instantáneas, que
+// rollback restauraría como administrador, o informes con los que comparar.
+func TestDataProblems(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ADARVE_HOME", home)
+	if probs := DataProblems(); len(probs) != 0 {
+		t.Errorf("sin datos no hay nada que apartar: %v", probs)
+	}
+	want := []string{filepath.Join(home, "snapshots"), filepath.Join(home, "reports"), filepath.Join(home, "schedule.log")}
+	for _, d := range want[:2] {
+		if err := os.Mkdir(d, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(want[2], nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" { // sin la umask
+		for _, p := range want {
+			if err := os.Chmod(p, 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var got []string
+	for _, p := range DataProblems() {
+		got = append(got, p.Path)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("no son de fiar %q, quiero %q", got, want)
 	}
 }

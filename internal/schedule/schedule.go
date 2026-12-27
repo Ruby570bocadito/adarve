@@ -20,6 +20,9 @@ import (
 // ErrUnsupported indica que no hay planificador conocido en este sistema.
 var ErrUnsupported = errors.New("la programación no está disponible en este sistema")
 
+// ErrHidden indica que la tarea existe pero este usuario no puede verla.
+var ErrHidden = errors.New("la tarea existe, pero solo un administrador puede ver su hora y su estado")
+
 // Status describe la tarea programada.
 type Status struct {
 	Enabled   bool   `json:"enabled"`
@@ -44,10 +47,12 @@ func ValidAt(at string) error {
 type Run struct {
 	Time      time.Time `json:"time"`
 	ScanScore int       `json:"scan_score"`
-	// ScanUnscored indica que no se pudo evaluar ningún control (ScanScore 0
-	// no es una puntuación).
-	ScanUnscored bool `json:"scan_unscored,omitempty"`
-	SurfaceScore int  `json:"surface_score"`
+	// ScanUnscored indica que el escaneo falló o no pudo evaluar ningún control
+	// (ScanScore 0 no es una puntuación), y SurfaceUnscored, que falló el
+	// análisis de superficie.
+	ScanUnscored    bool `json:"scan_unscored,omitempty"`
+	SurfaceScore    int  `json:"surface_score"`
+	SurfaceUnscored bool `json:"surface_unscored,omitempty"`
 	// Regressions cuenta los controles que han pasado de superados a
 	// fallidos y NewExposure, los cambios que aumentan la exposición, desde
 	// el análisis anterior.

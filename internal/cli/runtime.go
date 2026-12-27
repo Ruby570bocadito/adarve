@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -12,17 +13,24 @@ import (
 func runtimeGOOS() string   { return runtime.GOOS }
 func runtimeGOARCH() string { return runtime.GOARCH }
 
-// quoteArg escribe un argumento para una orden que el usuario copiará en
-// su terminal: entre comillas si tiene espacios u otros caracteres
-// especiales (dobles en Windows, simples en Linux).
+// plainArg es un argumento que no necesita comillas en ninguna terminal.
+var plainArg = regexp.MustCompile(`^[\pL\pN_./:=+,-]+$`)
+
+// quoteArg escribe un argumento de una orden que el usuario va a copiar en su
+// terminal: vale igual en PowerShell que en bash. Con comillas dobles, que
+// además entiende cmd, salvo que dentro haya algo que ahí significa otra cosa.
 func quoteArg(s string) string {
-	if s != "" && !strings.ContainsAny(s, " \t\"'$`\\;&|<>()*?#~!{}[]%") {
+	if plainArg.MatchString(s) {
 		return s
 	}
+	special, single := "\"$`!\\", `'\''`
 	if runtime.GOOS == "windows" {
-		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+		special, single = "\"$`!", "''" // ahí la barra es la de las rutas
 	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	if !strings.ContainsAny(s, special) {
+		return `"` + s + `"`
+	}
+	return "'" + strings.ReplaceAll(s, "'", single) + "'"
 }
 
 // checkConfirmTimeout valida --confirm-timeout: el dead-man switch revierte

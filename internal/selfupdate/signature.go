@@ -16,9 +16,11 @@ import (
 // que la release la publicó quien tiene la clave privada, aunque el espejo o
 // la cuenta de descarga estén comprometidos.
 //
-// La misma clave está en scripts/install.sh y scripts/install.ps1 (un test
-// lo comprueba). Para rotarla se añade la nueva aquí y se firma con ella;
-// la antigua se retira cuando ya no quedan versiones que solo la conozcan.
+// Las mismas claves están en scripts/install.sh y scripts/install.ps1 (un test
+// lo comprueba). Para cambiar de clave se añade la nueva en los tres sitios y
+// se publica firmando aún con la antigua, que es la que conocen los equipos;
+// después se firma con la nueva, y la antigua se retira cuando ya no quedan
+// versiones que solo la conozcan.
 //
 //go:embed release-signing.pub
 var releaseKeysPEM []byte

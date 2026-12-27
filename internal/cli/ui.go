@@ -6,247 +6,133 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
-	"strings"
-	"time"
+	"sync"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
-	"github.com/Ruby570bocadito/adarve/internal/config"
-	"github.com/Ruby570bocadito/adarve/internal/engine"
-	"github.com/Ruby570bocadito/adarve/internal/exceptions"
+	"github.com/Ruby570bocadito/adarve/internal/desktop"
 	"github.com/Ruby570bocadito/adarve/internal/platform"
-	"github.com/Ruby570bocadito/adarve/internal/probes"
-	"github.com/Ruby570bocadito/adarve/internal/remediate"
 	"github.com/Ruby570bocadito/adarve/internal/report"
-	"github.com/Ruby570bocadito/adarve/internal/schedule"
-	"github.com/Ruby570bocadito/adarve/internal/surface"
 	"github.com/Ruby570bocadito/adarve/internal/ui"
 	"github.com/Ruby570bocadito/adarve/internal/version"
 )
 
+type uiFlags struct {
+	port             int
+	noOpen, readOnly bool
+	profile          string
+}
+
 func newUICmd() *cobra.Command {
-	var port int
-	var noOpen bool
-	var profile string
+	var f uiFlags
 	cmd := &cobra.Command{
 		Use:   "ui",
-		Short: "Abrir la consola local en el navegador (postura, tendencia, plan e historial)",
-		Long: `Abre una consola en el navegador con la postura del equipo, la evolución de
-la puntuación, el plan de hardening por olas, el historial de escaneos y de
-cambios y las excepciones.
+		Short: "Abrir la consola en el navegador",
+		Long: `Abre la consola en el navegador: la puntuación, los controles con lo que se ha
+leído, el plan, lo que se ve desde la red, el historial y las excepciones.
 
-La consola solo escucha en 127.0.0.1 y exige el token aleatorio que aparece
-en la dirección: nadie más (ni otra web ni otro usuario del equipo) puede
-usarla. Solo lee y escanea; los cambios se aplican desde la terminal con
-"adarve harden".
+Solo escucha en este equipo (127.0.0.1) y exige la clave que lleva la
+dirección, así que no la puede usar otra web ni otro usuario.
+
+Para cambiar algo desde ella hay que abrirla con privilegios. Al pedir un
+cambio, el plan y un código de seis cifras salen en esta terminal, y solo se
+aplica si escribes ese código en la página. Con --read-only no puede cambiar
+nada.
 
 En un servidor sin escritorio, fija el puerto y usa un túnel SSH:
-  adarve ui --port 8790 --no-open
-  ssh -L 8790:127.0.0.1:8790 usuario@servidor   # y abre la dirección en tu equipo`,
+  adarve ui --port 8790 --no-open                 # en el servidor
+  ssh -L 8790:127.0.0.1:8790 usuario@servidor     # en tu equipo
+Después abre en tu equipo la dirección que ha dado el servidor.`,
 		Example: `  adarve ui
-  adarve ui --port 8790 --no-open`,
-		RunE: func(cmd *cobra.Command, _ []string) error { return runUI(port, noOpen, profile) },
+  adarve ui --read-only`,
+		RunE: func(cmd *cobra.Command, _ []string) error { return runUI(f) },
 	}
-	cmd.Flags().IntVar(&port, "port", 0, "puerto en 127.0.0.1 (por defecto, uno libre)")
-	cmd.Flags().BoolVar(&noOpen, "no-open", false, "no abrir el navegador")
-	cmd.Flags().StringVarP(&profile, "profile", "p", "", "perfil a evaluar (por defecto: según la plataforma)")
+	fl := cmd.Flags()
+	fl.BoolVar(&f.readOnly, "read-only", false, "solo para mirar: desde la consola no se puede cambiar nada")
+	fl.StringVarP(&f.profile, "profile", "p", "", profileUsage)
+	fl.IntVar(&f.port, "port", 0, "`puerto` de 127.0.0.1 (por defecto, uno libre)")
+	fl.BoolVar(&f.noOpen, "no-open", false, "no abrir el navegador, solo dar la dirección")
 	return cmd
 }
 
-func runUI(port int, noOpen bool, profile string) error {
-	if port < 0 || port > 65535 {
+func runUI(f uiFlags) error {
+	if f.port < 0 || f.port > 65535 {
 		return fmt.Errorf("--port debe estar entre 1 y 65535 (o 0: uno libre al azar)")
 	}
-	cfg := loadConfig()
-	b := &uiBackend{cfg: cfg, profile: profile, info: platform.Detect()}
-	if _, err := loadCatalog(cfg); err != nil {
+	cfg, cfgErr := readConfig()
+	if cfgErr != nil {
+		warn(cfgErr.Error())
+	}
+	b := &uiBackend{cfg: cfg, cfgErr: cfgErr, profile: f.profile, info: platform.Detect(), readOnly: f.readOnly, terminal: isTerminal(os.Stdout)}
+	cat, err := loadCatalog(b.cfg)
+	if err != nil {
+		return err
+	}
+	if _, err := resolveProfile(cat, b.info, b.profileID()); err != nil {
 		return err
 	}
 	srv, err := ui.New(b)
 	if err != nil {
 		return err
 	}
-	l, err := ui.Listen(port)
+	srv.Waiting = showCurrentChange
+	srv.SaveLook = saveLook
+	srv.SetLook(loadLook())
+	l, err := ui.Listen(f.port)
 	if err != nil {
-		return fmt.Errorf("no se pudo abrir el puerto %d en 127.0.0.1: %w", port, err)
+		return fmt.Errorf("no se pudo abrir el puerto %d en 127.0.0.1: %w", f.port, err)
 	}
 	base := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(l.Addr().(*net.TCPAddr).Port))
-	// La dirección con el token solo se muestra en la terminal. El
-	// navegador se abre con un fichero local privado que redirige con un
-	// código de un solo uso: el token no pasa por la línea de órdenes del
-	// navegador, que cualquier usuario del equipo puede leer en /proc.
+	// La dirección con el token solo se enseña en la terminal.
 	url := base + "/?t=" + srv.Token()
 
 	s := stdoutStyle()
-	fmt.Println()
-	fmt.Printf("  %s  %s %s\n", s.Bold(s.Cyan(report.Sym("▲")+" ADARVE")), s.Dim("·"), s.Dim("consola local  "+version.Version))
-	fmt.Printf("\n  %s %s\n", s.Dim("Dirección:"), s.Bold(url))
-	fmt.Printf("  %s\n", s.Dim("Solo accesible desde este equipo y con el token de la dirección. Ctrl+C para cerrar."))
-	if !b.info.IsAdmin {
-		fmt.Printf("  %s %s\n", s.Yellow(report.Sym("⚠")), s.Yellow("Sin privilegios algunos controles quedarán sin evaluar. "+report.AdminHint(b.info.Family)))
+	say("\n  %s  %s %s\n", s.Bold(s.Cyan(report.Sym("▲")+" ADARVE")), s.Dim("·"), s.Dim("consola local  "+version.Version))
+	say("\n  %s %s\n", s.Dim("Dirección:"), s.Bold(url))
+	say("  %s\n", s.Dim("Solo se abre desde este equipo y con esa dirección. Ctrl+C para cerrar."))
+	if a := b.actions(); a.Enabled {
+		say("  %s\n", s.Dim("Si pides un cambio en la consola, el código que lo autoriza aparecerá aquí."))
+	} else if !b.info.IsAdmin {
+		say("  %s %s\n", s.Yellow(report.Sym("⚠")), s.Yellow("Sin privilegios algunos controles quedarán sin evaluar y no se pueden aplicar cambios. "+report.AdminHint(b.info.Family)))
+	} else {
+		say("  %s\n", s.Dim("Solo lectura: desde la consola no se puede cambiar nada."))
 	}
-	fmt.Println()
+	say("\n")
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Al cerrar la terminal (SIGHUP; en Windows, SIGTERM) la consola se cierra
+	// en orden: un cambio en marcha termina antes lo que está aplicando.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
-	if !noOpen {
-		launcher, cleanup, err := srv.WriteLauncher(base)
-		if err == nil {
-			defer cleanup()
-			err = report.Open(launcher)
-		}
-		if err != nil {
-			fmt.Printf("  %s No se pudo abrir el navegador (%v): copia la dirección.\n\n", s.Yellow("!"), err)
-		}
+	if !f.noOpen {
+		remove := openBrowser(srv, base)
+		defer remove()
 	}
 	return srv.Serve(ctx, l)
 }
 
-// uiBackend implementa ui.Backend con los mismos componentes que la CLI.
-type uiBackend struct {
-	cfg     config.Config
-	profile string
-	info    platform.Info
-}
-
-func (b *uiBackend) State() ui.State {
-	st := ui.State{Version: version.Version, Hostname: b.info.Hostname, System: b.info.DisplayName(), Family: b.info.Family,
-		Role: b.info.Role, IsAdmin: b.info.IsAdmin}
-	st.ReportsDir, _ = reportsDir(b.cfg)
-	if cat, err := loadCatalog(b.cfg); err == nil {
-		if p, err := resolveProfile(cat, b.info, firstNonEmpty(b.profile, b.cfg.Profile)); err == nil {
-			st.Profile, st.ProfileID = p.Name, p.ID
-		}
+// openBrowser abre la consola en el navegador, sin esperar: ya tiene que haber
+// alguien atendiendo. remove borra el fichero con el que se abre.
+func openBrowser(srv *ui.Server, base string) (remove func()) {
+	failed := func(err error) {
+		say("  %s No se pudo abrir el navegador (%v): copia la dirección.\n\n", stdoutStyle().Yellow("!"), err)
 	}
-	return st
-}
-
-func (b *uiBackend) Scan(ctx context.Context) (*engine.Report, string, error) {
-	rep, err := scanReport(ctx, b.cfg, b.profile, nil, nil, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	attachScanChanges(b.cfg, rep)
-	_, jsonPath, _, _, err := saveReport(b.cfg, rep)
-	if err != nil {
-		return nil, "", err
-	}
-	return rep, strings.TrimSuffix(filepath.Base(jsonPath), ".json"), nil
-}
-
-func (b *uiBackend) Reports() ([]report.Meta, error) {
-	dir, _ := reportsDir(b.cfg)
-	return report.ListSaved(dir, b.info.Hostname)
-}
-
-func (b *uiBackend) Report(id string) (*engine.Report, error) {
-	dir, _ := reportsDir(b.cfg)
-	return report.LoadSaved(dir, id)
-}
-
-func (b *uiBackend) Plan(ctx context.Context, wave int) ([]ui.PlanItem, error) {
-	cat, err := loadCatalog(b.cfg)
-	if err != nil {
-		return nil, err
-	}
-	prof, err := resolveProfile(cat, b.info, firstNonEmpty(b.profile, b.cfg.Profile))
-	if err != nil {
-		return nil, err
-	}
-	eng := engine.New()
-	eng.HostTags = b.info.Tags
-	results := evaluate(ctx, eng, cat.Select(b.info.Tags, prof.ID), b.info, nil)
-	items := remediate.BuildPlan(ctx, results, remediate.Options{Wave: wave, DomainJoined: b.info.DomainJoined})
-	out := make([]ui.PlanItem, 0, len(items))
-	for _, it := range items {
-		p := ui.PlanItem{RuleID: it.Rule.ID, Title: it.Rule.Title, Severity: string(it.Rule.Severity), Category: it.Rule.Category,
-			Status: string(it.Status), Reason: it.Reason, Summary: it.Rule.Remediation.Summary,
-			Risk: it.Rule.Remediation.BreakingRisk, Reboot: it.Rule.Remediation.RebootRequired}
-		for _, st := range it.Steps {
-			p.Steps = append(p.Steps, st.Desc)
-		}
-		out = append(out, p)
-	}
-	return out, nil
-}
-
-func (b *uiBackend) Changes() ([]ui.Change, error) {
-	ms, err := snapshotStore().List()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]ui.Change, 0, len(ms))
-	for _, m := range ms {
-		c := ui.Change{ID: m.ID, CreatedAt: m.CreatedAt, Wave: m.Wave, Status: m.Status, Profile: m.Profile, Reboot: m.RebootRequired}
-		for _, r := range m.Rules {
-			switch r.Outcome {
-			case remediate.OutcomeVerified:
-				c.Verified++
-			case remediate.OutcomeFailed, remediate.OutcomeNotEffective:
-				c.Failed++
-			case remediate.OutcomeNothing:
-				c.Nothing++
-			}
-		}
-		for _, e := range m.Entries {
-			if e.RolledBack {
-				c.RolledBack++
-			}
-		}
-		out = append(out, c)
-	}
-	return out, nil
-}
-
-func (b *uiBackend) Schedule(ctx context.Context) (*ui.ScheduleInfo, error) {
-	info := &ui.ScheduleInfo{}
-	if runs, err := schedule.ReadRuns(schedule.LogPath(config.DataDir())); err == nil {
-		if len(runs) > 10 {
-			runs = runs[len(runs)-10:]
-		}
-		info.Runs = runs
-	}
-	sched, err := schedule.New()
-	if err != nil {
-		info.Unsupported = true
-		return info, nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	st, err := sched.Get(ctx)
-	if err != nil {
-		st.Detail = "no se pudo consultar la tarea: " + err.Error()
-	}
-	info.Status = st
-	if st.Mechanism != "" && probes.Privileged() {
-		info.Notify = notifyText(loadConfig().Notify)
-	}
-	return info, nil
-}
-
-func (b *uiBackend) Surface(ctx context.Context) (*surface.Report, error) {
-	rep, err := analyzeSurface(ctx)
+	var file string
+	page, err := srv.Launcher(base)
 	if err == nil {
-		attachSurfaceChanges(loadConfig(), rep)
+		file, err = desktop.Write("adarve-consola.html", page)
 	}
-	return rep, err
-}
-
-func (b *uiBackend) Exceptions() ([]ui.Exception, error) {
-	if !configTrusted() {
-		return nil, fmt.Errorf("exceptions.yaml no es fiable: otro usuario podría haberlo modificado (adarve init restablece los permisos)")
+	if err != nil {
+		failed(err)
+		return func() {}
 	}
-	f, err := exceptions.Load(exceptionsPath())
-	if err != nil && len(f.Exceptions) == 0 {
-		return nil, err
-	}
-	now := time.Now()
-	out := make([]ui.Exception, 0, len(f.Exceptions))
-	for _, e := range f.Exceptions {
-		out = append(out, ui.Exception{Rule: e.Rule, Reason: e.Reason, Owner: e.Owner, Hosts: e.Hosts,
-			Created: e.Created, Expires: e.Expires, Expired: e.Expired(now), DaysLeft: e.DaysLeft(now)})
-	}
-	return out, nil
+	remove = sync.OnceFunc(func() { _ = os.Remove(file) })
+	srv.Opened = remove
+	go func() {
+		if _, err := desktop.Open(file); err != nil {
+			failed(err)
+		}
+	}()
+	return remove
 }

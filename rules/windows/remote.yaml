@@ -69,9 +69,20 @@ references:
   nist: [AC-17(2), SC-8]
   mitre_techniques: [T1021.006, T1040]
 check:
+  # «winrm set» guarda lo que cambia en WSMAN\Service, no en la directiva.
   all:
-    - {label: AllowBasic, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service, name: AllowBasic, op: eq, expected: 0, default: 0}
-    - {label: AllowUnencryptedTraffic, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service, name: AllowUnencryptedTraffic, op: eq, expected: 0, default: 0}
+    - label: AllowBasic
+      any:
+        - {label: directiva, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service, name: AllowBasic, op: eq, expected: 0}
+        - all:
+            - {label: sin directiva, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service, name: AllowBasic, op: absent}
+            - {label: local, probe: registry, path: HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Service, name: auth_basic, op: eq, expected: 0, default: 0}
+    - label: AllowUnencryptedTraffic
+      any:
+        - {label: directiva, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service, name: AllowUnencryptedTraffic, op: eq, expected: 0}
+        - all:
+            - {label: sin directiva, probe: registry, path: HKLM\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service, name: AllowUnencryptedTraffic, op: absent}
+            - {label: local, probe: registry, path: HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Service, name: allow_unencrypted, op: eq, expected: 0, default: 0}
 remediation:
   summary: Deshabilitar "Allow Basic authentication" y "Allow unencrypted traffic" en el servicio WinRM.
   breaking_risk: low

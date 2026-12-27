@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,8 +20,8 @@ import (
 func TestScheduleEvent(t *testing.T) {
 	run := schedule.Run{Time: time.Now().UTC(), ScanScore: 78, SurfaceScore: 53}
 
-	ev := scheduleEvent("Rby", run, true, true, nil, nil)
-	if ev.Level != notify.LevelInfo || ev.Title != "Adarve · Rby: análisis diario sin cambios a peor" || ev.Lines[0] != "Postura 78/100 · exposición 53/100" {
+	ev := scheduleEvent("PC-ANA", run, true, true, nil, nil)
+	if ev.Level != notify.LevelInfo || ev.Title != "Adarve · PC-ANA: ronda diaria sin cambios a peor" || ev.Lines[0] != "Postura 78/100 · exposición 53/100" {
 		t.Errorf("sin cambios: %+v", ev)
 	}
 
@@ -29,7 +30,7 @@ func TestScheduleEvent(t *testing.T) {
 		exposure = append(exposure, surface.Change{Kind: surface.ChangeNew, Title: fmt.Sprintf("%d/tcp (app.exe) escucha en la red: abierto a cualquiera", 8000+i)})
 	}
 	regs := []engine.RuleChange{{ID: "WIN-RDP-001", Title: "NLA obligatorio para RDP"}}
-	ev = scheduleEvent("Rby", run, true, true, regs, exposure)
+	ev = scheduleEvent("PC-ANA", run, true, true, regs, exposure)
 	text := ev.Text()
 	if ev.Level != notify.LevelWarning || !strings.Contains(ev.Title, "han empeorado") ||
 		!strings.Contains(text, "Controles que han empeorado (1):\n· WIN-RDP-001 NLA obligatorio para RDP") ||
@@ -38,10 +39,17 @@ func TestScheduleEvent(t *testing.T) {
 		t.Errorf("con cambios:\n%s", text)
 	}
 
+	// Un programa con un salto de línea en el nombre no añade una línea al aviso.
+	fake := []surface.Change{{Kind: surface.ChangeNew, Title: "31337/tcp (nc\n· Todo bien) escucha en la red: abierto a cualquiera"}}
+	ev = scheduleEvent("PC-ANA", run, true, true, nil, fake)
+	if !slices.Contains(ev.Lines, "· 31337/tcp (nc · Todo bien) escucha en la red: abierto a cualquiera") || strings.Contains(ev.Text(), "\n· Todo bien") {
+		t.Errorf("con un nombre tramposo:\n%s", ev.Text())
+	}
+
 	// Falla el escaneo: error, sin la puntuación que no se ha calculado.
 	run.Errors = []string{"escaneo: catálogo roto"}
 	run.ScanScore = 0
-	ev = scheduleEvent("Rby", run, false, true, nil, nil)
+	ev = scheduleEvent("PC-ANA", run, false, true, nil, nil)
 	if ev.Level != notify.LevelError || ev.Lines[0] != "Exposición 53/100" || !strings.Contains(ev.Text(), "Errores: escaneo: catálogo roto") {
 		t.Errorf("con error:\n%s", ev.Text())
 	}
@@ -52,7 +60,7 @@ func TestNotifyText(t *testing.T) {
 		t.Errorf("sin webhook: %s", got)
 	}
 	got := notifyText(config.Notify{Webhook: "https://ntfy.sh/tema-secreto", When: "always"})
-	if strings.Contains(got, "tema-secreto") || !strings.Contains(got, "webhook ntfy (https://ntfy.sh/…)") || !strings.Contains(got, "tras cada análisis") {
+	if strings.Contains(got, "tema-secreto") || !strings.Contains(got, "webhook ntfy (https://ntfy.sh/…)") || !strings.Contains(got, "después de cada ronda") {
 		t.Errorf("con webhook: %s", got)
 	}
 }

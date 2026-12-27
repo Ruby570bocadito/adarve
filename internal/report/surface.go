@@ -10,6 +10,8 @@ import (
 	"github.com/Ruby570bocadito/adarve/pkg/rule"
 )
 
+var severityMany = map[rule.Severity]string{rule.SevCritical: "críticos", rule.SevHigh: "altos", rule.SevMedium: "medios", rule.SevLow: "bajos", rule.SevInfo: "informativos"}
+
 // SurfaceConsole escribe el análisis de superficie de ataque para humanos.
 // Sin all, los servicios que solo escuchan en el propio equipo se resumen.
 func SurfaceConsole(w io.Writer, rep *surface.Report, all bool, s Style) {
@@ -19,7 +21,7 @@ func SurfaceConsole(w io.Writer, rep *surface.Report, all bool, s Style) {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "  %s  %s %s\n", s.Bold(s.Cyan(Sym("▲")+" ADARVE")), s.Dim("·"), s.Dim("superficie de ataque  "+rep.Version))
 	fmt.Fprintln(w, "  "+line)
-	fmt.Fprintf(w, "  %s %s %s\n", s.Dim(pad("Equipo", 9)), s.Bold(host.Hostname), s.Dim("· "+host.DisplayName()))
+	fmt.Fprintf(w, "  %s "+Hang+"%s %s\n", s.Dim(pad("Equipo", 9)), s.Bold(host.Hostname), s.Dim("· "+host.DisplayName()))
 	local, ephemeral := 0, 0
 	for _, p := range rep.Ports {
 		switch {
@@ -37,32 +39,9 @@ func SurfaceConsole(w io.Writer, rep *surface.Report, all bool, s Style) {
 	} else {
 		reach = s.Bold(reach)
 	}
-	fmt.Fprintf(w, "  %s %s · %d solo locales\n", s.Dim(pad("Servicios", 9)), reach, local)
-	if fw := rep.Firewall; fw != nil && fw.Linux() {
-		state := s.Green("entrada bloqueada por defecto")
-		if fw.InputPolicy == "accept" {
-			state = s.Yellow("entrada permitida por defecto")
-		}
-		if fw.InputPolicy == "" {
-			fmt.Fprintf(w, "  %s %s\n", s.Dim(pad("Firewall", 9)), s.Yellow("sin reglas de entrada (nftables, iptables): no filtra nada"))
-		} else {
-			fmt.Fprintf(w, "  %s %s · %s %s\n", s.Dim(pad("Firewall", 9)), fw.Source, state, s.Dim(fmt.Sprintf("· %d reglas de entrada", fw.InboundRules)))
-		}
-	} else if fw != nil {
-		var parts []string
-		for _, p := range fw.Active() {
-			state := s.Green("activo")
-			if !p.Enabled {
-				state = s.Red("desactivado")
-			} else if !p.BlockInbound {
-				state = s.Yellow("activo, entrada permitida por defecto")
-			} else {
-				state += ", entrada bloqueada por defecto"
-			}
-			parts = append(parts, "perfil "+p.Name+": "+state)
-		}
-		fmt.Fprintf(w, "  %s %s %s\n", s.Dim(pad("Firewall", 9)), strings.Join(parts, " · "), s.Dim(fmt.Sprintf("· %d reglas de entrada", fw.InboundRules)))
-	}
+	fmt.Fprintf(w, "  %s "+Hang+"%s · %s\n", s.Dim(pad("Servicios", 9)), reach, plural(local, "solo local", "solo locales"))
+	fw := NewFirewall(rep.Firewall)
+	fmt.Fprintf(w, "  %s "+Hang+"%s\n", s.Dim(pad("Firewall", 9)), fw.paint(s)(fw.Text))
 
 	fmt.Fprintln(w)
 	c := scoreColor(s, rep.Score)
@@ -74,14 +53,14 @@ func SurfaceConsole(w io.Writer, rep *surface.Report, all bool, s Style) {
 	var parts []string
 	for _, sev := range rule.Severities {
 		if n := counts[sev]; n > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s", n, strings.ToLower(SeverityLabel(sev))))
+			parts = append(parts, plural(n, strings.ToLower(SeverityLabel(sev)), severityMany[sev]))
 		}
 	}
 	summary := s.Green(Sym("✓") + " sin hallazgos")
 	if len(rep.Findings) > 0 {
 		summary = s.Red(Sym("✗")+" "+plural(len(rep.Findings), "hallazgo", "hallazgos")) + s.Dim(" ("+strings.Join(parts, ", ")+")")
 	}
-	fmt.Fprintf(w, "              %s\n", summary)
+	fmt.Fprintf(w, "              "+Hang+"%s\n", summary)
 	surfaceChanges(w, rep, s)
 
 	if len(rep.Findings) > 0 {
@@ -90,16 +69,19 @@ func SurfaceConsole(w io.Writer, rep *surface.Report, all bool, s Style) {
 		fmt.Fprintln(w, "  "+line)
 		for _, f := range rep.Findings {
 			sev := f.Severity
-			fmt.Fprintf(w, "  %s %s %s %s\n", s.Red(Sym("✗")), sevColor(s, sev)(pad(SeverityLabel(sev), 8)), s.Cyan(pad(f.Subject, 10)), f.Title)
-			fmt.Fprintf(w, "  %s %s\n", strings.Repeat(" ", 21), s.Dim(f.Detail))
-			fmt.Fprintf(w, "  %s %s\n", strings.Repeat(" ", 21), s.Green(Sym("→")+" "+f.Fix))
+			fmt.Fprintf(w, "  %s %s %s "+Hang+"%s\n", s.Red(Sym("✗")), s.Severity(sev), s.Cyan(pad(f.Subject, 10)), f.Title)
+			fmt.Fprintf(w, "  %s "+Hang+"%s\n", strings.Repeat(" ", 21), s.Dim(f.Detail))
+			fmt.Fprintf(w, "  %s "+Hang+"%s\n", strings.Repeat(" ", 21), s.Green(Sym("→")+" "+f.Fix))
 		}
 	}
 
 	fmt.Fprintln(w)
 	var tb Table
 	tb.Indent = "  "
-	header := []any{Styled("PUERTO", s.Dim), Styled("DIRECCIÓN", s.Dim), Styled("ALCANCE", s.Dim)}
+	header := []any{Styled("PUERTO", s.Dim), Styled("DIRECCIÓN", s.Dim)}
+	if all { // sin --all, todo lo que sale escucha en la red
+		header = append(header, Styled("ALCANCE", s.Dim))
+	}
 	if rep.Firewall != nil {
 		header = append(header, Styled("FIREWALL", s.Dim))
 	}
@@ -126,14 +108,16 @@ func SurfaceConsole(w io.Writer, rep *surface.Report, all bool, s Style) {
 			}
 			procCell = Styled(truncate(proc+" · "+text, 46), s.Yellow)
 		}
-		scope := Styled("red", s.Yellow)
+		row := []any{fmt.Sprintf("%d/%s", p.Port, p.Proto), truncate(strings.Join(p.Addresses, ", "), 28)}
 		switch {
+		case !all:
 		case p.Ephemeral:
-			scope = Styled("cliente", s.Dim)
+			row = append(row, Styled("cliente", s.Dim))
 		case p.Scope == surface.ScopeLoopback:
-			scope = Styled("local", s.Dim)
+			row = append(row, Styled("local", s.Dim))
+		default:
+			row = append(row, Styled("red", s.Yellow))
 		}
-		row := []any{fmt.Sprintf("%d/%s", p.Port, p.Proto), truncate(strings.Join(p.Addresses, ", "), 28), scope}
 		if rep.Firewall != nil {
 			switch p.Firewall {
 			case surface.FirewallOpen:
@@ -160,13 +144,21 @@ func SurfaceConsole(w io.Writer, rep *surface.Report, all bool, s Style) {
 		tb.Write(w)
 	}
 	if !all && local+ephemeral > 0 {
-		fmt.Fprintf(w, "  %s\n", s.Dim(fmt.Sprintf("+ %d solo locales y %d sockets de cliente (adarve surface --all)", local, ephemeral)))
+		var more []string
+		if local > 0 {
+			more = append(more, plural(local, "solo local", "solo locales"))
+		}
+		if ephemeral > 0 {
+			more = append(more, plural(ephemeral, "puerto de cliente", "puertos de cliente"))
+		}
+		fmt.Fprintf(w, "  %s\n", s.Dim("+ "+strings.Join(more, " y ")+" (adarve surface --all)"))
 	}
 
 	if len(rep.Shares) > 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintf(w, "  %s %s\n", s.Bold("RECURSOS COMPARTIDOS"), s.Dim(fmt.Sprintf("(%d)", len(rep.Shares))))
 		fmt.Fprintln(w, "  "+line)
+		tb := Table{Indent: "  "}
 		for _, sh := range rep.Shares {
 			var acc []string
 			for _, a := range sh.Access {
@@ -177,21 +169,23 @@ func SurfaceConsole(w io.Writer, rep *surface.Report, all bool, s Style) {
 				acc = append(acc, x)
 			}
 			acc = append(acc, sh.Options...)
-			name := sh.Name
-			if sh.Path != "" && sh.Path != sh.Name {
-				name += " " + s.Dim(sh.Path)
+			path := sh.Path
+			if path == sh.Name {
+				path = ""
 			}
-			fmt.Fprintf(w, "  %s %s  %s\n", s.Dim(pad(sh.Kind, 6)), name, s.Dim(strings.Join(acc, " · ")))
+			tb.Row(Styled(sh.Kind, s.Dim), sh.Name, Styled(path, s.Dim), Styled(strings.Join(acc, " · "), s.Dim))
 		}
+		tb.Write(w)
 	}
 	if len(rep.Admins) > 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintf(w, "  %s %s\n", s.Bold("ADMINISTRADORES"), s.Dim(fmt.Sprintf("(%d)", len(rep.Admins))))
 		fmt.Fprintln(w, "  "+line)
+		tb := Table{Indent: "  "}
 		for _, a := range rep.Admins {
-			extra := strings.Trim(strings.Join([]string{a.Kind, a.Source}, " · "), " ·")
-			fmt.Fprintf(w, "  %s %s\n", a.Name, s.Dim(extra))
+			tb.Row(a.Name, Styled(strings.Trim(strings.Join([]string{a.Kind, a.Source}, " · "), " ·"), s.Dim))
 		}
+		tb.Write(w)
 	}
 
 	fmt.Fprintln(w)
